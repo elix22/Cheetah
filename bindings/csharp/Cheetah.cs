@@ -19,7 +19,7 @@ public static unsafe partial class Cheetah
     public const string Library = "purr_embed";
 #endif
 
-    public const uint PURR_EMBED_ABI = 67;
+    public const uint PURR_EMBED_ABI = 70;
     public const uint PURR_EMBED_TOUCHES = 32;
     public const uint PURR_EMBED_TRAVEL_TEXT = 128;
     public const uint PURR_EMBED_CHECKPOINT_TEXT = 512;
@@ -45,6 +45,12 @@ public static unsafe partial class Cheetah
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     public static extern double purr_embed_frame(purr_embed* e, float seconds, purr_embed_input* input, float width, float height);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] [return: M(U.I1)]
+    public static extern bool purr_embed_frame_begin(purr_embed* e, float seconds, purr_embed_input* input, float width, float height);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] [return: M(U.I1)]
+    public static extern bool purr_embed_frame_ready(purr_embed* e, [M(U.I1)] bool wait);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     public static extern void purr_embed_player_camera(purr_embed* e, double x, double y, double z, double pitch, double yaw, double roll, float field_of_view, float aspect, float near_clip, float far_clip, float half_height, [M(U.I1)] bool orthographic);
@@ -254,7 +260,16 @@ public static unsafe partial class Cheetah
     public static extern void purr_embed_timeout(purr_embed* e, uint seconds);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void purr_embed_late_join(purr_embed* e, int how);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     public static extern void purr_embed_network_says_lost(purr_embed* e, [M(U.I1)] bool says);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void purr_embed_network_reliable(purr_embed* e, uint serial, [M(U.I1)] bool reliable);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void purr_embed_network_takes_codes(purr_embed* e, [M(U.I1)] bool takes);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] [return: M(U.I1)]
     public static extern bool purr_embed_consensus_room(purr_embed* e, uint serial, byte* route, uint port, [M(U.I1)] bool create);
@@ -398,6 +413,8 @@ public unsafe struct purr_embed_status
     public uint received_rate;
     public uint again_rate;
     public uint ahead_ticks;
+    public float join_progress;
+    public fixed byte purr_pad_end[4];
 }
 
 [StructLayout(LayoutKind.Sequential)]

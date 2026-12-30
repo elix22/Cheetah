@@ -13,7 +13,7 @@ run-name: Builds (${{ github.ref_name }})
 
 on:
   push:
-    branches: [builds]
+    branches: [builds, builds-dev]
     tags: ['build-*']
   workflow_dispatch:
 
