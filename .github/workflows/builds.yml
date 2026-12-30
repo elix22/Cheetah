@@ -1,0 +1,357 @@
+# This fork's own workflow; every other file here is upstream's, at the release the branch `builds` starts from.
+#
+# Builds purr, Cheetah's compiler, for Windows, Linux and macOS, as upstream's release.yml packages it, and tries what
+# each builds: games for its own system, Linux, Android (arm64, x86-64), the web, and iOS (on the Mac, in a simulator).
+# On a tag `build-*` it also puts the three archives, with their SHA-256 sums, on this fork's release of that tag:
+#
+#     git tag build-0.57.0-1 && git push origin build-0.57.0-1
+#
+# To move to a newer Cheetah: merge upstream's tag (v0.58.0, say) into `builds` and push. purr's version is the newest
+# upstream tag the commit has.
+name: Builds
+run-name: Builds (${{ github.ref_name }})
+
+on:
+  push:
+    branches: [builds]
+    tags: ['build-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PURR_HIDDEN: '1'
+  PURR_EXTERNAL_DIRS: ''
+
+concurrency:
+  group: builds-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - id: version
+        run: |
+          tag=$(git describe --tags --match 'v[0-9]*' --abbrev=0)
+          echo "${tag#v}" | grep -qxE '[0-9]+\.[0-9]+\.[0-9]+'
+          echo "version=${tag#v}" | tee -a "$GITHUB_OUTPUT"
+
+  package:
+    name: Package (${{ matrix.platform }})
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            os: windows-2025
+          - platform: linux-x64
+            os: ubuntu-24.04
+          - platform: macos-arm64
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    env:
+      PURR_VERSION: ${{ needs.version.outputs.version }}
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CCACHE_DIR: ${{ github.workspace }}/build/ccache
+      CCACHE_MAXSIZE: 500M
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NODIRECT: 'true'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      # Windows and Linux build with the LLVM purr's built-in clang comes from
+      # (cmake/LLVM.cmake), which builds players' games: the runners' own is
+      # older. clang-toolchain.cmake finds it through LLVM_ROOT.
+      - name: LLVM version
+        run: |
+          version=$(sed -nE 's/^set\(PURR_LLVM_VERSION ([0-9.]+)\).*/\1/p' cmake/LLVM.cmake)
+          test -n "$version"
+          echo "LLVM_VERSION=$version" >> "$GITHUB_ENV"
+      - name: Install tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          major=${LLVM_VERSION%%.*}
+          codename=$(lsb_release -cs)
+          bash .github/llvm-key.sh
+          echo "deb https://apt.llvm.org/$codename/ llvm-toolchain-$codename-$major main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y clang-$major lld-$major llvm-$major ninja-build zstd ccache
+          echo "LLVM_ROOT=/usr/lib/llvm-$major" >> "$GITHUB_ENV"
+      - name: Cache LLVM tools (Windows)
+        id: llvm-tools
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:/llvm/bin/clang.exe
+            C:/llvm/bin/clang++.exe
+            C:/llvm/bin/clang-scan-deps.exe
+            C:/llvm/bin/llvm-ar.exe
+            C:/llvm/bin/llvm-ranlib.exe
+            C:/llvm/bin/llvm-lib.exe
+            C:/llvm/bin/llvm-rc.exe
+            C:/llvm/bin/llvm-windres.exe
+            C:/llvm/bin/llvm-mt.exe
+            C:/llvm/bin/lld.exe
+            C:/llvm/bin/ld.lld.exe
+            C:/llvm/bin/lld-link.exe
+            C:/llvm/bin/wasm-ld.exe
+            C:/llvm/lib/clang
+          key: llvm-tools-v1-Windows-${{ env.LLVM_VERSION }}-${{ hashFiles('cmake/LLVM.cmake', 'cmake/*toolchain.cmake') }}
+      # LLVM's own release, the very archive purr's package unpacks: its
+      # programs and clang's headers.
+      - name: Install tools (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          ninja --version
+          zstd --version
+          if ! command -v ccache >/dev/null 2>&1; then
+            choco install ccache -y --no-progress
+          fi
+          ccache --version
+          if [ '${{ steps.llvm-tools.outputs.cache-hit }}' != true ]; then
+            name="clang+llvm-$LLVM_VERSION-x86_64-pc-windows-msvc"
+            mkdir -p /c/llvm
+            curl -fsSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/$name.tar.zst" \
+              | zstd -d -q --long=31 | tar -x -f - -C /c/llvm --strip-components=1 "$name/bin" "$name/lib/clang"
+          fi
+          echo "LLVM_ROOT=C:/llvm" >> "$GITHUB_ENV"
+      - name: Install tools (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install ninja llvm lld zstd ccache
+          echo "LLVM_ROOT=$(brew --prefix llvm)" >> "$GITHUB_ENV"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+      # Web builds download wasi-sdk's C library (cmake/wasi-toolchain.cmake),
+      # and MinGW builds llvm-mingw's (cmake/mingw-toolchain.cmake).
+      - uses: actions/cache@v4
+        with:
+          path: build/wasi-sdk-*
+          key: wasi-sdk-${{ runner.os }}-${{ hashFiles('cmake/wasi-toolchain.cmake') }}
+      - uses: actions/cache@v4
+        if: runner.os == 'Windows'
+        with:
+          path: build/llvm-mingw-*
+          key: llvm-mingw-${{ hashFiles('cmake/mingw-toolchain.cmake') }}
+      # What every system's package builds Linux games against (cmake/linux-toolchain.cmake).
+      - uses: actions/cache@v4
+        with:
+          path: build/linux-sysroot-*
+          key: linux-sysroot-${{ runner.os }}-${{ hashFiles('cmake/linux-toolchain.cmake') }}
+      # The package builds clang and lld into purr from LLVM's release (cmake/LLVM.cmake).
+      - uses: actions/cache@v4
+        with:
+          path: build/llvm-[0-9]*
+          key: llvm-${{ runner.os }}-${{ hashFiles('cmake/LLVM.cmake') }}
+      # On macOS, LLVM's libraries are bitcode, which lld compiles as it links
+      # purr (minutes); its cache keeps that work between runs.
+      - uses: actions/cache@v4
+        if: runner.os == 'macOS'
+        with:
+          path: build/package/lto-cache
+          key: lto-1-${{ hashFiles('cmake/LLVM.cmake', 'compiler/cli/llvm/cc.cpp') }}
+          restore-keys: lto-1-
+      - name: Cache compiled objects
+        id: compiled-objects
+        uses: actions/cache/restore@v4
+        with:
+          path: build/ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-package-${{ env.LLVM_VERSION }}-${{ github.sha }}
+          restore-keys: ccache-${{ runner.os }}-${{ runner.arch }}-package-${{ env.LLVM_VERSION }}-
+
+      # The package's halves: purr itself with clang inside, the platform layer
+      # for this system (on Windows, MinGW's, which its games are built for),
+      # for the web, for Linux where this isn't it, and for each Android CPU
+      # with the runner's NDK (ANDROID_NDK_HOME).
+      - name: Package
+        run: |
+          # MinGW stages its tools before the native tools replace them.
+          if [ "$RUNNER_OS" = Windows ]; then
+            cmake --preset mingw-release -DPURR_VERSION="$PURR_VERSION"
+            cmake --build --preset mingw-release --target purr_cli purrls purr_platform
+          fi
+          cmake --preset package -DPURR_VERSION="$PURR_VERSION"
+          targets=(purr_cli purrls)
+          if [ "$RUNNER_OS" != Windows ]; then targets+=(purr_platform); fi
+          cmake --build --preset package --target "${targets[@]}"
+          # A Mac's games are for Intel too, which takes both halves of each library
+          if [ "$RUNNER_OS" = macOS ]; then
+            cmake --preset macos-x86_64 -DPURR_VERSION="$PURR_VERSION"
+            cmake --build --preset macos-x86_64 --target purr_platform
+            sh .github/mac-universal.sh platform/libpurr_platform.a
+          fi
+          cmake --preset web-package -DPURR_VERSION="$PURR_VERSION"
+          cmake --build --preset web-package --target purr_platform
+          if [ "$RUNNER_OS" != Linux ]; then
+            cmake --preset linux-release -DPURR_VERSION="$PURR_VERSION"
+            cmake --build --preset linux-release --target purr_platform
+          fi
+          for abi in arm64 x86_64; do
+            cmake --preset android-package-$abi
+            cmake --build --preset android-package-$abi --target purr_platform
+          done
+          cmake -DNAME=purr-${{ matrix.platform }} -DZIP=ON -P cmake/package.cmake
+      - name: The systems it runs on
+        run: node tools/oldest_systems.mjs build/dist/purr
+      # An editor's .NET writes a symbolic link as a file holding its target's name, so an archive has none
+      - name: No links in it
+        run: |
+          links=$(find build/dist/purr -type l)
+          if [ -n "$links" ]; then
+            echo "::error::The package has symbolic links, which Unity's editor can't unpack: $links"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: purr-${{ matrix.platform }}
+          path: build/dist/purr-${{ matrix.platform }}.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - name: Save compiled objects
+        if: always() && !cancelled() && steps.compiled-objects.outputs.cache-primary-key != '' && steps.compiled-objects.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build/ccache
+          key: ${{ steps.compiled-objects.outputs.cache-primary-key }}
+
+  # Each archive, unpacked on a clean machine, builds games for every system
+  try:
+    name: Try it (${{ matrix.platform }})
+    needs: [version, package]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            os: windows-2025
+          - platform: linux-x64
+            os: ubuntu-24.04
+          - platform: macos-arm64
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      PURR_VERSION: ${{ needs.version.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v4
+        with:
+          name: purr-${{ matrix.platform }}
+          path: build/dist
+      - name: Unpack
+        run: |
+          mkdir -p build/unpacked
+          (cd build/unpacked && cmake -E tar xf ../dist/purr-${{ matrix.platform }}.zip)
+          said=$(build/unpacked/bin/purr --version | head -1)
+          [ "$said" = "purr $PURR_VERSION" ] || { echo "::error::The package's purr says '$said', not purr $PURR_VERSION"; exit 1; }
+      - name: Games of its own
+        run: |
+          purr=build/unpacked/bin/purr
+          mkdir -p build/try
+          printf 'singleton Count { int n; }\nsystem Tick(mut Count c) { c.n += 1; }\nscene Main { }\n' > build/try/main.purr
+          "$purr" build build/try --release -o build/tried/game
+          build/tried/game --frames 60
+          "$purr" build build/try --distribution --web -o build/tried/web/index.html
+          node compiler/cli/tests/linux_test.mjs --purr "$purr"
+      # purr/embed.h: the libraries an engine of one's own loads
+      - name: Games inside another engine
+        run: |
+          purr=build/unpacked/bin/purr
+          game=compiler/cli/tests/unity_ios_game
+          "$purr" unity $game -o build/embed/here --release
+          for system in linux android web ios; do "$purr" unity $game -o build/embed/$system --release --$system; done
+          case "$RUNNER_OS" in Windows) library=dll ;; macOS) library=dylib ;; *) library=so ;; esac
+          ls -l build/embed/here/*."$library" build/embed/linux/*.so build/embed/android/android/*/libpurr_game.so \
+            build/embed/web/purr-game.js build/embed/ios/ios/Purr/sources.txt
+      - name: Games for Intel Macs
+        if: runner.os == 'macOS'
+        run: |
+          node compiler/cli/tests/mac_universal_test.mjs --purr build/unpacked/bin/purr --keep build/mac-games
+          tar -czf build/mac-games.tgz -C build mac-games
+      - name: A game in the iOS simulator
+        if: runner.os == 'macOS'
+        run: |
+          device=$(xcrun simctl list devices available -j | node -e '
+            const all = JSON.parse(require("node:fs").readFileSync(0, "utf8")).devices;
+            const phone = Object.entries(all).filter(([os]) => os.includes("iOS")).flatMap(([, d]) => d).find((d) => d.name.startsWith("iPhone"));
+            if (!phone) { console.error("this Mac has no iPhone to simulate"); process.exit(1); }
+            console.log(phone.udid);')
+          xcrun simctl bootstatus "$device" -b
+          node compiler/cli/tests/unity_ios_test.mjs --purr build/unpacked/bin/purr --game compiler/cli/tests/unity_ios_game \
+            --work build/ios-test --simulator "$device" --also /usr/bin/clang
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'macOS'
+        with:
+          name: mac-games
+          path: build/mac-games.tgz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  intel-mac:
+    name: On an Intel Mac
+    needs: try
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac-games
+      - run: |
+          tar -xzf mac-games.tgz
+          node compiler/cli/tests/mac_universal_test.mjs --played mac-games
+
+  release:
+    name: Release
+    needs: [version, package, try, intel-mac]
+    if: startsWith(github.ref, 'refs/tags/build-')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: purr-*
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cd dist
+          sha256sum purr-*.zip | tee SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes "purr $VERSION, built by this fork from $GITHUB_SHA. Upstream: https://github.com/PurrNet/Cheetah" \
+            purr-*.zip SHA256SUMS
