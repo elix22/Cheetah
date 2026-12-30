@@ -1,4 +1,4 @@
-# This fork's own workflow; every other file here is upstream's, at the release the branch `builds` starts from.
+# This fork's own workflow. It and bindings/ are what the fork adds; every other file is upstream's, at the release the branch `builds` starts from.
 #
 # Builds purr, Cheetah's compiler, for Windows, Linux and macOS, as upstream's release.yml packages it, and tries what
 # each builds: games for its own system, Linux, Android (arm64, x86-64), the web, and iOS (on the Mac, in a simulator).
@@ -7,7 +7,7 @@
 #     git tag build-0.57.0-1 && git push origin build-0.57.0-1
 #
 # To move to a newer Cheetah: merge upstream's tag (v0.58.0, say) into `builds` and push. purr's version is the newest
-# upstream tag the commit has.
+# upstream tag the commit has. Then run bindings/generate.py, whose C# is of that version's header.
 name: Builds
 run-name: Builds (${{ github.ref_name }})
 
@@ -44,6 +44,14 @@ jobs:
           tag=$(git describe --tags --match 'v[0-9]*' --abbrev=0)
           echo "${tag#v}" | grep -qxE '[0-9]+\.[0-9]+\.[0-9]+'
           echo "version=${tag#v}" | tee -a "$GITHUB_OUTPUT"
+
+  # bindings/csharp/Cheetah.cs is what the header gives; `try` runs it on each system
+  bindings:
+    name: C# bindings
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 bindings/generate.py --check
 
   package:
     name: Package (${{ matrix.platform }})
@@ -291,6 +299,13 @@ jobs:
           case "$RUNNER_OS" in Windows) library=dll ;; macOS) library=dylib ;; *) library=so ;; esac
           ls -l build/embed/here/*."$library" build/embed/linux/*.so build/embed/android/android/*/libpurr_game.so \
             build/embed/web/purr-game.js build/embed/ios/ios/Purr/sources.txt
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: The C# bindings
+        run: |
+          python=$(command -v python3 || command -v python)
+          "$python" bindings/check.py --match build/embed/here
       - name: Games for Intel Macs
         if: runner.os == 'macOS'
         run: |
@@ -335,7 +350,7 @@ jobs:
 
   release:
     name: Release
-    needs: [version, package, try, intel-mac]
+    needs: [version, bindings, package, try, intel-mac]
     if: startsWith(github.ref, 'refs/tags/build-')
     runs-on: ubuntu-24.04
     permissions:
