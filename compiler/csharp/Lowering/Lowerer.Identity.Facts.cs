@@ -402,12 +402,12 @@ namespace PurrNet.Cheetah.CSharp
 
         static bool IsIdentityBase(ITypeSymbol type) =>
             type is INamedTypeSymbol n && NamespaceEquals(n.ContainingNamespace, "PurrNet.Cheetah")
-            && (n.Name == "SimulatedIdentity" || IsGodotNodeBase(n));
+            && (n.Name == "SimulatedIdentity" || n.Name == "SimulatedPlayerIdentity" || IsGodotNodeBase(n));
 
         // A class that derives from SimulatedIdentity: a component, and the code that runs for the entities that have it.
         static bool IsIdentity(ITypeSymbol type)
         {
-            if (type == null || type.TypeKind != TypeKind.Class)
+            if (type == null || type.TypeKind != TypeKind.Class || IsIdentityBase(type))
                 return false;
             for (var b = type.BaseType; b != null; b = b.BaseType)
                 if (IsIdentityBase(b))
@@ -805,6 +805,9 @@ namespace PurrNet.Cheetah.CSharp
             // ...and a slot of a closed hierarchy of the game's data, by its declaration (Lowerer.Values.Hierarchy.cs)
             if (syntax == null && accessor == null)
                 accessor = FamilySlotDeclaration(method);
+            // ...and a constructor that makes a value, which asks the match about what it is handed (Lowerer.Small.cs)
+            if (syntax == null && accessor == null)
+                accessor = MakerDeclaration(method);
             if (syntax == null && accessor == null || IsGenerated(method))
                 return null;
             var f = new Facts { Method = method, Syntax = syntax, Accessor = accessor, Model = ModelOf((SyntaxNode)syntax ?? accessor), Entry = syntax != null && Entries.Any(k => Has(method, k)) };
@@ -1065,6 +1068,7 @@ namespace PurrNet.Cheetah.CSharp
                 if (!OfAction(call.Key, m))
                     Asked(f, call.Key, call.Value);
             TagsUsed(f);
+            PlayersUsed(f); // (Identity.Players)
             foreach (var call in calls)
                 Call(f, call.Key, call.Value);
             foreach (var node in Seen(f))
@@ -1084,6 +1088,10 @@ namespace PurrNet.Cheetah.CSharp
                     // `new PhysicsMaterial2D()`, which the match counts (Unity.Physics2D.Materials)
                     case BaseObjectCreationExpressionSyntax made:
                         Material2DFacts(f, made);
+                        MakerSite(f, made); // (Lowerer.Small.cs)
+                        break;
+                    case ConstructorInitializerSyntax chained:
+                        MakerSite(f, chained);
                         break;
                     // The identity itself, handed on: the component is held. Compared, or kept in a place (`Instance =
                     // this`), it is the entity, and nothing of the component is read
@@ -1196,6 +1204,8 @@ namespace PurrNet.Cheetah.CSharp
             ControllerFacts(f, call, original);
             WheelFacts(f, call, original); // (Unity.Physics.Wheels)
             AnimatorCallFacts(f, call, original); // (Unity.Animator)
+            AgentCallFacts(f, call, original); // (Unity.Agents)
+            NavigationCallFacts(f, call, original);
             GodotLearnCall(f, call, original);
             ChunksNoteCall(f, call, original);
             BehaviorTreeNoteCall(f, call, original, f.Model);
@@ -1355,6 +1365,9 @@ namespace PurrNet.Cheetah.CSharp
                 return;
             // ...and a car's (Unity.Physics.Cars)
             if (CarMemberFacts(f, node, symbol, receiver))
+                return;
+            // ...and a NavMesh agent's (Unity.Agents)
+            if (AgentMemberFacts(f, node, symbol, receiver))
                 return;
             // ...and a PurrAnimator's, and a bone's place (Unity.Animator)
             if (AnimatorMemberFacts(f, node, symbol, receiver))

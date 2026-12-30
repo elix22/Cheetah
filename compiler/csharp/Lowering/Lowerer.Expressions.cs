@@ -435,7 +435,7 @@ namespace PurrNet.Cheetah.CSharp
                 case SyntaxKind.FalseLiteralExpression:
                     return "false";
                 case SyntaxKind.DefaultLiteralExpression:
-                    return Material2DNull(literal) ? Material2DType() + " { }" : "default";
+                    return Material2DNull(literal) ? Material2DType() + " { }" : ZeroOf(model.GetTypeInfo(literal).ConvertedType, literal) ?? "default";
                 case SyntaxKind.NullLiteralExpression:
                     // A material that is none (Unity.Physics2D.Materials)
                     if (Material2DNull(literal))
@@ -582,6 +582,8 @@ namespace PurrNet.Cheetah.CSharp
         // that is set has no declaration Purr reads, so its use is the error in any class but a simulated one.
         string ChangingStatic(ExpressionSyntax at, ISymbol symbol)
         {
+            if (PlayersProperty(at, symbol) is string players) // (Identity.Players)
+                return players;
             if (symbol == null || !symbol.IsStatic || symbol.DeclaringSyntaxReferences.Length == 0 || symbol.ContainingType == null || IsGenerated(symbol))
                 return null;
             // A static property with code: its expression, written here (Identity.Statics)
@@ -936,11 +938,21 @@ namespace PurrNet.Cheetah.CSharp
         IEnumerable<string> CallArguments(InvocationExpressionSyntax call, IMethodSymbol method, Dispatcher through = null)
         {
             var original = (method.ReducedFrom ?? method).OriginalDefinition;
+            // Values a `params` takes one by one are the array C# makes of them (Lowerer.Params.cs)
+            var spread = original.DeclaringSyntaxReferences.Length > 0 && !IsGenerated(original) ? SpreadParameter(call, method, model) : null;
+            var list = HandedArguments(call.ArgumentList.Arguments, method, spread, through);
+            if (spread != null)
+                list.Add(SpreadArgument(call, method, spread));
+            return list;
+        }
+
+        // ...a constructor's too, less those `spread` takes
+        List<string> HandedArguments(SeparatedSyntaxList<ArgumentSyntax> arguments, IMethodSymbol method, IParameterSymbol spread = null, Dispatcher through = null)
+        {
+            var original = (method.ReducedFrom ?? method).OriginalDefinition;
             bool own = original.DeclaringSyntaxReferences.Length > 0 && !IsGenerated(original);
             var list = new List<string>();
-            // Values a `params` takes one by one are the array C# makes of them (Lowerer.Params.cs)
-            var spread = own ? SpreadParameter(call, method, model) : null;
-            foreach (var argument in call.ArgumentList.Arguments)
+            foreach (var argument in arguments)
             {
                 var parameter = own ? ParameterOf(argument, method) : null;
                 if (spread != null && Same(parameter, spread))
@@ -974,8 +986,6 @@ namespace PurrNet.Cheetah.CSharp
                 else
                     list.Add(Argument(argument));
             }
-            if (spread != null)
-                list.Add(SpreadArgument(call, method, spread));
             return list;
         }
 
@@ -1083,9 +1093,10 @@ namespace PurrNet.Cheetah.CSharp
             // A class under another is its component and those of the classes above it (Identity.Inherit)
             if (IsIdentity(type) && LineageCreation(creation, type, later) is string lineage)
                 return lineage;
-            if (inits.Count == 0 && later == null)
+            var fields = Starting(type, model.GetSymbolInfo(creation).Symbol as IMethodSymbol,
+                set => inits.OfType<AssignmentExpressionSyntax>().Any(a => a.Left is IdentifierNameSyntax to && to.Identifier.ValueText == set) || later != null && later.Any(l => l.Key == set));
+            if (inits.Count == 0 && later == null && fields.Count == 0)
                 return creation.Parent is ArgumentSyntax arg && IsSpawnArgument(arg) ? name : name + " { }";
-            var fields = new List<string>();
             foreach (var init in inits)
             {
                 if (init is AssignmentExpressionSyntax a && a.Left is IdentifierNameSyntax field)
