@@ -111,6 +111,7 @@ typedef struct param {
     bool changes; // T&, not const T&
     bool refers;  // T& or const T&
     bool reads;   // ...and it's read first: UPARAM(ref)
+    bool fixed;   // const T, const T& or const T*
     const tok *value; // Where its default starts, NULL for none
     loc at;
 } param;
@@ -129,6 +130,7 @@ enum {
     N_BODY = 256, N_BODY_SET = 512, N_PHYSICS = 1024, N_SCALE = 2048, N_SCALE_SET = 4096, N_CHUNKS = 8192, N_CHUNKS_SET = 16384,
     N_ANIMATOR = 1 << 15, N_ANIMATOR_SET = 1 << 16,
     N_SCENES = 1 << 17, N_RESULT = 1 << 18, N_RESULT_SET = 1 << 19, N_INPUT = 1 << 20,
+    N_JUMP = 1 << 21, // It moves its Actor's body through the World, where a later line or call of it hasn't the body itself (put_jump)
 };
 
 // What a FindAll loop reads at its own row: a component of the entity it's at
@@ -280,12 +282,15 @@ typedef struct decl {
     bool constraint; // UPhysicsConstraintComponent, one too (constraints.inc)
     bool collider;   // A collision component of Unreal's, or one that derives from one, and one too (colliders.inc)
     bool scene;      // A component of Unreal's that only has a place, or one that derives from one, and one too (scenes.inc)
-    bool apart;      // Any of the four
+    bool modifier;   // UNavModifierComponent, or one that derives from it, and one too (obstacles.inc)
+    bool apart;      // Any of the five
+    bool area;       // What a TSubclassOf<UNavArea> is of, a number in the match (obstacles.inc)
     unsigned hides; // What Visibility sets of it (visibility.inc)
     unsigned shown; // ...and of an Actor of it, whole
     bool hidden;    // ...or of a class it shares its fields with
     bool library; // The plugin's own, which the match has once its code uses it
     bool unreals; // A type of Unreal's, which the lowering has the code of
+    const char *plain_purr; // ...that is one of Purr's own there, "Color", whose fields are that one's and whose methods are Unreal's (colors.inc)
     bool made; // A class whose prefab the code names: spawned, or what a TSubclassOf is of
     const char *purr; // The type of a package's it is, "Geometry.Mesh", NULL for the project's own (geometry.inc)
     bool declared;    // The plugin's headers have it, and its methods say what each is there
@@ -348,6 +353,7 @@ void cpp_parse_body(program *prog, method *m);    // Its statements, once
 expr *cpp_parse_value(program *prog, const tok *at); // A default
 expr *cpp_parse_default(program *prog, const field *f); // ...of a field or a constant
 decl *cpp_find(const program *prog, str name);
+bool cpp_names_area(const program *prog, str name); // Whether it's a class of a NavMesh's areas: UNavArea_Null, or one of the project's
 method *cpp_method(const decl *d, str name);      // The class's own
 const tok *cpp_past(const tok *t);                // Past the ')', ']' or '}' that closes the one at `t`
 bool tok_is(const tok *t, const char *text);

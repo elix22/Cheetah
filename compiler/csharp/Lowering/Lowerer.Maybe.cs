@@ -250,7 +250,7 @@ namespace PurrNet.Cheetah.CSharp
             // Its Transform or its GameObject as a value is the entity
             if (IsUnityObject(owner) && (symbol.Name == "transform" || symbol.Name == "gameObject"))
                 return EntityText(binding);
-            return AnimatorProperty(binding, symbol) ?? ControllerProperty(binding, symbol) ?? WheelProperty(binding, symbol) ?? CarProperty(binding, symbol)
+            return AnimatorProperty(binding, symbol) ?? ControllerProperty(binding, symbol) ?? WheelProperty(binding, symbol) ?? CarProperty(binding, symbol) ?? AgentProperty(binding, symbol)
                 ?? (IsKeptBody(owner) ? Rigidbody2DProperty(binding, symbol) ?? RigidbodyProperty(binding, symbol) : null)
                 ?? LayerProperty(binding, symbol) ?? ActiveProperty(binding, symbol) ?? ChunksMember(binding, symbol) ?? GameObjectRefusal(binding, symbol);
         }
@@ -350,7 +350,7 @@ namespace PurrNet.Cheetah.CSharp
             if (named.Read != null)
                 return named.Read;
             string entity = ObjectEntity(left) ?? EntityText(left);
-            return named.There == null ? entity : "(" + named.There + " ? " + entity + " : " + Arm(b.Right, ObjectEntity(b.Right)) + ")";
+            return named.There == null ? entity : "(" + named.There + " ? " + Arm(left, entity) + " : " + Arm(b.Right, ObjectEntity(b.Right)) + ")";
         }
 
         // `target ??= other;`: set where the reference names nothing (a `T?`: where it has none). A statement in

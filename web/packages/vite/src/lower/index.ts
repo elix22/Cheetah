@@ -5,6 +5,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import ts from "@typescript/typescript6";
+import { NAV_PARTS, navNamed } from "./agents.js";
 import { animatorAssets } from "./animator.js";
 import { Shared, editorShared } from "../shared.js";
 import { Classes, holdsSimulated, ownName } from "./classes.js";
@@ -12,15 +13,17 @@ import {
     Code, floatText, intText, madeOf, maker, purrText, SUPPORT, textOf, zeroOf, type Compile, type Context,
 } from "./code.js";
 import {
-    heardByEach, problemAt, purrLocal, purrType, purrTypeName, purrWord, sameType, schemaName, viewCallEvent, viewCallRoot,
-    type Problem, type PType, type Shown, type SimClass, type SimEntity, type SimField, type SimMethod, type SimParam,
+    heardByEach, navSlot, OWN_ENUMS, ownEnumNames, problemAt, purrLocal, purrType, purrTypeName, purrWord, sameType, schemaName, viewCallEvent, viewCallRoot,
+    type NavKind, type Problem, type PType, type Shown, type SimClass, type SimEntity, type SimField, type SimMethod, type SimParam,
     type SimPlain, type SimStruct, type SimTreeNode,
 } from "./model.js";
+import { CARVING_OPTIONS } from "./obstacles.js";
 import { loadsOf, opensRooms, type Load } from "./loads.js";
-import { TILES } from "./physics.js";
+import { markPhysics, PACKAGE, TILE_OUTLINES, TILES } from "./physics.js";
 import { Out, type Origin } from "./out.js";
 import { Tree, type Dispatch, type Picked, type Region, type Variant } from "./tree.js";
 import { Helpers, MATCH_CLOCKS } from "./helpers.js";
+import { Sharing } from "./sharing.js";
 import { isWheel, WHEEL_CHANGES, WHEEL_COMPONENT } from "./wheels.js";
 
 // These Match getters throw as soon as the page reads them, even without a call.
@@ -56,6 +59,10 @@ export interface Settings {
     readonly maxPlayers?: number;
     /** Seconds a silent player stays in the match (5 when left out). */
     readonly timeout?: number;
+    /** How players join a Consensus match under way ("checked" when left out). */
+    readonly lateJoiners?: "checked" | "always-checked" | "never-checked";
+    /** With "checked", the seconds that may take (20 when left out). */
+    readonly lateJoinLimit?: number;
     /** Lag-compensation collider history window in seconds (`0` disables history). */
     readonly maxRewind?: number;
     /** How clients keep up ("rollback" when left out). */
@@ -238,9 +245,11 @@ export class Frontend {
         const sources = program.getSourceFiles().filter(f => !f.isDeclarationFile && !/[\\/]node_modules[\\/]/.test(f.fileName));
         const files = sources.filter(f => holdsSimulated(checker, f));
         const classes = new Classes(checker, files, shared, sources);
+        const withClasses = new Set([...classes.all.map(c => c.file), ...classes.entities.map(e => e.file)]);
+        const refusals = [...withClasses].flatMap(file => shared.refusals(checker, file));
+        for (const { node, message } of refusals) classes.problems.push(problemAt("PTS0099", node, message));
         const problems: Problem[] = [...classes.problems];
         // TypeScript's own errors in a file with simulated classes or defined entities: the lowering reads what TypeScript worked out
-        const withClasses = new Set([...classes.all.map(c => c.file), ...classes.entities.map(e => e.file)]);
         const addTypeScriptErrors = (file: ts.SourceFile) => {
             for (const d of [...program.getSyntacticDiagnostics(file), ...program.getSemanticDiagnostics(file)]) {
                 if (d.category !== ts.DiagnosticCategory.Error || d.start === undefined || !d.file) continue;
@@ -347,9 +356,39 @@ export class Frontend {
                 visit(file);
             }
         }
+        // Nothing has ground to walk but what the game's code gives: agents and what asks for the way would find none, and an obstacle is in no way
+        if (!classes.laysGround) {
+            const lay = "Give the object that is the ground its NavMesh when it spawns, like @on(Events.Spawned) lay() { " +
+                "Navigation.setGround(this, Navigation.NavMesh.fromMesh(floor)); }";
+            for (const ent of classes.entities) {
+                const agent = navSlot(ent.slots, "agent"), obstacle = navSlot(ent.slots, "obstacle");
+                if (agent) problems.push(problemAt("PTS0004", agent.node, `${ent.name}'s PurrNavMeshAgent goes nowhere: the match has no ground to walk. ${lay}`));
+                if (obstacle) problems.push(problemAt("PTS0004", obstacle.node, `${ent.name}'s PurrNavMeshObstacle is in nobody's way: the match has no ground to walk. ${lay}`));
+            }
+            for (const [node, what] of classes.groundAsks) problems.push(problemAt("PTS0004", node, `${what}: the match has no ground to walk. ${lay}`));
+        }
+        if (!classes.givesObstacles && !classes.entities.some(ent => navSlot(ent.slots, "obstacle"))) {
+            for (const node of classes.removesObstacles) {
+                problems.push(problemAt("PTS0004", node, "Navigation.removeObstacle takes nothing away: nothing in the match has an obstacle. Give something one with " +
+                    "Navigation.setObstacle or a PurrNavMeshObstacle in its defineEntity, or remove this line."));
+            }
+        }
+        // One that has no hole goes by nothing that's said of it. (With carving: false it's there to be turned on again)
+        if (!classes.setsCarving) {
+            for (const ent of classes.entities) {
+                const options = navSlot(ent.slots, "obstacle")?.options;
+                if (options && !options.has("carving")) for (const name of CARVING_OPTIONS) if (options.has(name)) classes.carvingAsks.set(options.get(name)!, name);
+            }
+            for (const [node, name] of classes.carvingAsks) {
+                problems.push(problemAt("PTS0004", node, `${name} does nothing here: it's of the hole an obstacle cuts, and this one cuts none. Add carving: true, or remove ${name}.`));
+            }
+        }
+        // What else the lowering has against an expression that names what TypeScript can't have of a library: that is why
+        const refused = refusals.map(r => wholeOf(r.node));
         // A method the classes under its own inherit is lowered for each: its mistake is one
         const once = new Set<string>();
         const each = problems.filter(p => {
+            if (p.code !== "PTS0099" && refused.some(node => holds(node, p))) return false;
             const key = `${p.file}:${p.line}:${p.column}:${p.code}:${p.message}`;
             return !once.has(key) && !!once.add(key);
         });
@@ -359,6 +398,21 @@ export class Frontend {
                  empty: classes.all.length === 0 && classes.entities.length === 0, loads: loadsOf(program),
                  opensRooms: opensRooms(program) };
     }
+}
+
+/** The whole expression or declaration that a name is written in, without the block it's a line of. */
+function wholeOf(node: ts.Node): ts.Node {
+    const { parent } = node;
+    const more = ts.isExpression(parent) && !ts.isFunctionLike(parent) || ts.isTypeNode(parent) || ts.isQualifiedName(parent) || ts.isVariableDeclaration(parent)
+        || ts.isVariableDeclarationList(parent) || ts.isExpressionStatement(parent) || ts.isReturnStatement(parent) || ts.isPropertyDeclaration(parent) || ts.isParameter(parent);
+    return more ? wholeOf(parent) : node;
+}
+
+function holds(node: ts.Node, problem: Problem): boolean {
+    const file = node.getSourceFile();
+    if (file.fileName !== problem.file) return false;
+    const at = file.getPositionOfLineAndCharacter(problem.line - 1, problem.column - 1);
+    return node.getStart(file) <= at && at < node.end;
 }
 
 function failed(file: string, code: string, message: string, line = 1, column = 1): Lowered {
@@ -418,8 +472,9 @@ function flatten(text: string | ts.DiagnosticMessageChain): string {
     return ts.flattenDiagnosticMessageText(text, "\n");
 }
 
-/** The component of its entity that a parameter asks for: a class, a body, a collider, or the one that keeps a part of it. */
+/** The component of its entity that a parameter asks for: a class, a body, a collider, an agent, an obstacle, or the one that keeps a part of it. */
 function asked(p: SimParam): string {
+    if (p.component === "agent" || p.component === "obstacle") return NAV_PARTS[p.component].component;
     return p.part ?? (p.type.k === "entity" && p.type.of ? p.type.of.name : purrType(p.type));
 }
 
@@ -450,6 +505,7 @@ class Writer {
     private readonly attachParts = new Set<SimEntity>();
     /** The Views, as their methods were lowered. */
     readonly shown: Shown[] = [];
+    private readonly sharing: Sharing;
 
     constructor(
         private readonly checker: ts.TypeChecker,
@@ -458,7 +514,9 @@ class Writer {
         private readonly helpers: Helpers,
         private readonly problems: Problem[],
         private readonly settings: Settings,
-    ) {}
+    ) {
+        this.sharing = new Sharing(checker, classes, helpers, helpers.sources);
+    }
 
     write(): Out {
         const out = this.out;
@@ -473,12 +531,16 @@ class Writer {
         if (this.settings.tickRate !== undefined) out.raw(1, `tickRate = ${this.settings.tickRate};`);
         if (this.settings.maxPlayers !== undefined) out.raw(1, `maxPlayers = ${this.settings.maxPlayers};`);
         if (this.settings.timeout !== undefined) out.raw(1, `timeout = ${this.settings.timeout};`);
+        if (this.settings.lateJoiners === "always-checked") out.raw(1, "lateJoiners = LateJoiners.AlwaysChecked;");
+        if (this.settings.lateJoiners === "never-checked") out.raw(1, "lateJoiners = LateJoiners.NeverChecked;");
+        if (this.settings.lateJoinLimit !== undefined) out.raw(1, `lateJoinLimit = ${this.settings.lateJoinLimit};`);
         if (this.settings.maxRewind !== undefined && this.settings.maxRewind > 0) out.raw(1, `maxRewind = ${this.settings.maxRewind};`);
         if (this.settings.prediction === "delay") out.raw(1, "prediction = Prediction.Delay;");
         if (this.settings.prediction === "owned") out.raw(1, "prediction = Prediction.Owned;");
         if (this.settings.predictionRange !== undefined) out.raw(1, `predictionRange = ${this.settings.predictionRange};`);
         if (this.settings.hostMigration) out.raw(1, "hostMigration = true;");
         if (this.settings.propagateOwnership === false) out.raw(1, "propagateOwnership = false;");
+        out.raw(1, "rightHanded = true;"); // As glTF is, and every renderer the page can have: what a replay is shown by
         out.raw(0, "}");
         out.blank();
         out.raw(0, "scene Main { }");
@@ -533,7 +595,7 @@ class Writer {
         }
         for (const name of [...this.support].sort()) {
             out.blank();
-            for (const line of SUPPORT[name]!) out.line(0, line, null);
+            for (const line of SUPPORT[name]!) out.line(0, markPhysics(line), null);
         }
         for (const name of [...this.customSupport.keys()].sort()) {
             out.blank();
@@ -575,6 +637,8 @@ class Writer {
             }
         }
         this.writeStructs();
+        const declared = out.lines.flatMap(line => /^(?:component|singleton|struct|event|enum|input) @?(\w+)/.exec(line)?.[1] ?? []);
+        out.settle(`Box${this.classes.physics}D`, new Set(declared));
         return out;
     }
 
@@ -640,14 +704,16 @@ class Writer {
                 if (slot.tsName === "TilemapCollider" && !declared.has("PurrTiles")) {
                     declared.add("PurrTiles");
                     this.out.blank();
-                    for (const line of TILES) this.out.line(0, line, slot.node);
+                    for (const line of TILES) this.out.line(0, markPhysics(line), slot.node);
                 }
                 this.out.blank();
                 this.out.line(0, `/// The ${slot.key} of an entity: a ${slot.tsName} that is a part of it, on an entity of its own`, slot.node);
-                this.out.line(0, `component ${slot.part.kept} { Entity<${isWheel(slot) ? WHEEL_COMPONENT : slot.purr}> of; }`, slot.node);
+                this.out.line(0, `component ${slot.part.kept} { Entity<${isWheel(slot) ? WHEEL_COMPONENT : PACKAGE + slot.purr}> of; }`, slot.node);
             }
         }
     }
+
+    private tileOutlines = false;
 
     /** Attaches extra compound / tilemap `Part` shapes to a spawned `defineEntity`. */
     private attachPartsFunction(ent: SimEntity): void {
@@ -662,12 +728,17 @@ class Writer {
             after: [], before: [], isAbstract: false,
         };
         const helper = new Code({
-            checker: this.checker, classes: this.classes, tree: this.tree, helpers: this.helpers,
+            checker: this.checker, classes: this.classes, tree: this.tree, helpers: this.helpers, sharing: this.sharing,
             shownIndex: this.shownIndex, support: this.support, customSupport: this.customSupport, use: () => {}, useAny: () => {},
             started: plain => `${plain.struct.name} { }`, starts: () => [], make: () => "", usePicked: () => "",
         }, dummyMethod, new Out(), this.problems);
         const { params, lines } = helper.compileEntityParts(ent);
         if (!lines.length) return;
+        if (!this.tileOutlines && lines.some(line => line.includes(`${PACKAGE}Chain {`) && line.includes(" PurrTile {"))) {
+            this.tileOutlines = true;
+            out.blank();
+            for (const line of TILE_OUTLINES) out.line(0, markPhysics(line), ent.node.name);
+        }
         out.blank();
         out.line(0, `Entity<${ent.name}> purrAttachParts_${ent.name}(${[`Entity<${ent.name}> owner`, ...params].join(", ")})`, ent.node.name);
         out.line(0, "{", null);
@@ -1067,19 +1138,10 @@ class Writer {
             if (text === "VisibilityGroup.none") return null;
             return refuse("VisibilityGroup.none");
         }
-        case "navPathStatus": {
-            const text = node.getText().replace(/\s+/g, "");
-            if (text === "PathStatus.Complete" || text === "Navigation.PathStatus.Complete") return null;
-            if (text === "PathStatus.Partial" || text === "Navigation.PathStatus.Partial") return "Navigation.PathStatus.Partial";
-            if (text === "PathStatus.Invalid" || text === "Navigation.PathStatus.Invalid") return "Navigation.PathStatus.Invalid";
-            return refuse("PathStatus.Complete, PathStatus.Partial or PathStatus.Invalid");
-        }
-        case "behaviorStatus": {
-            const text = node.getText().replace(/\s+/g, "");
-            if (text === "BehaviorStatus.Running") return null;
-            if (text === "BehaviorStatus.Success") return "BehaviorTrees.Status.Success";
-            if (text === "BehaviorStatus.Failure") return "BehaviorTrees.Status.Failure";
-            return refuse("BehaviorStatus.Running, BehaviorStatus.Success or BehaviorStatus.Failure");
+        case "navPathStatus": case "navAvoidance": case "navObstacleShape": case "behaviorStatus": {
+            const own = OWN_ENUMS[type.k], [on, name = ""] = node.getText().replace(/\s+/g, "").replace(/^Navigation\./, "").split(".");
+            if (on !== own.said || !Object.hasOwn(own.names, name)) return refuse(`${own.said}.${ownEnumNames(own)}`);
+            return name === Object.keys(own.names)[0] ? null : `${own.purr}.${own.names[name]}`;
         }
         default:
             return refuse("a literal value");
@@ -1092,7 +1154,7 @@ class Writer {
 
     private code(method: SimMethod, out: Out, problems: Problem[] = this.problems, as?: Compile, writing = true, called?: Variant[]): Code {
         const context: Context = {
-            checker: this.checker, classes: this.classes, tree: this.tree, helpers: this.helpers,
+            checker: this.checker, classes: this.classes, tree: this.tree, helpers: this.helpers, sharing: this.sharing,
             shownIndex: this.shownIndex, support: this.support, customSupport: this.customSupport,
             started: plain => this.started(plain, this.startsOf(plain)) ?? `${plain.struct.name} { }`,
             starts: plain => this.startLines(plain),
@@ -1385,7 +1447,7 @@ class Writer {
             out.line(0, `system ${purr}(${params.join(", ")})`, method.node.name);
         } else if (method.kind === "on") {
             const event = method.event === "Started" ? "EarlySpawned"
-                : method.eventChunk && each ? method.event!.replace("Chunks.", "Chunks.Chunk") : method.event!;
+                : method.eventChunk && each ? method.event!.replace("Chunks.", "Chunks.Chunk") : `${method.eventPhysics ? PACKAGE : ""}${method.event!}`;
             if (method.changedField) {
                 out.line(0, `${method.isAsync ? "async " : ""}event(${event} purrChange) ${purr}(${params.join(", ")})`,
                          method.node.name);
@@ -1429,19 +1491,19 @@ class Writer {
     }
 
     /**
-     * Each behavior tree run in the match: `<Class>_<name>_Run`, a `tree` statement over the class's hidden field.
+     * Each behavior tree run in the match: `<Class>_<name>_Run`, a `tree` statement over the class's hidden field. One more
+     * for each class under it whose steps are other bodies: `<Class>_<name>_Run_<Under>`.
      */
     private writeForms(): void {
         const out = this.out;
         for (const cls of this.classes.all) {
-            const call = (m: SimMethod) => `${this.tree.variant(m, cls, "function").purr}()`;
             const given = `given (mut ${cls.name} purrSelf, Time purrTime)`;
-            for (const bt of cls.behaviorTrees) {
-                if (!bt.used) continue;
+            for (const { bt, of, run } of cls.behaviorTrees.flatMap(bt => [...bt.runs].map(([of, run]) => ({ bt, of, run })))) {
+                const call = (m: SimMethod) => `${this.tree.step(m, of).purr}()`;
                 const origin = bt.node.name;
                 out.blank();
-                out.name(bt.run, `${cls.name}.${bt.name}.run`, origin);
-                out.line(0, `BehaviorTrees.Status ${bt.run}() ${given}`, origin);
+                out.name(run, `${cls.name}.${bt.name}.run`, origin);
+                out.line(0, `BehaviorTrees.Status ${run}() ${given}`, origin);
                 out.line(0, "{", null);
                 out.line(1, `tree (purrSelf.${bt.place}, purrTime.tick)`, origin);
                 out.line(1, "{", null);
@@ -1463,12 +1525,15 @@ class Writer {
         }
     }
 
-    /** The member of a wheel that `expr` is or is in (`car.frontLeft.steerAngle`, `wheel.suspensionSpring.spring`). */
-    private wheelMemberIn(expr: ts.Expression): string | null {
-        if (this.classes.physics !== 3) return null;
+    /** The member of a wheel, an agent or an obstacle that `expr` is or is in (`car.frontLeft.steerAngle`, `wheel.suspensionSpring.spring`). */
+    private partMemberIn(expr: ts.Expression): { name: string; of: "wheel" | NavKind } | null {
+        if (this.classes.physics !== 3 && !this.classes.usesNav.size) return null;
         for (let at = expr; ts.isPropertyAccessExpression(at); at = at.expression) {
             const type = this.checker.getNonNullableType(this.checker.getTypeAtLocation(at.expression));
-            if (ownName(this.checker, type.getSymbol()) === "Physics3D.WheelCollider") return at.name.text;
+            const own = ownName(this.checker, type.getSymbol());
+            if (own === "Physics3D.WheelCollider") return { name: at.name.text, of: "wheel" };
+            const nav = navNamed(own);
+            if (nav) return { name: at.name.text, of: nav };
         }
         return null;
     }
@@ -1500,14 +1565,14 @@ class Writer {
                 node.forEachChild(visit);
                 return;
             }
-            const wheel = expr && this.wheelMemberIn(expr);
-            if (wheel) {
-                // Reached from a parameter, an object of the page's or a variable: a wheel is the match's wherever it is
+            const part = expr && this.partMemberIn(expr);
+            if (part) {
+                // Reached from a parameter, an object of the page's or a variable: a wheel, an agent or an obstacle is the match's wherever it is
                 if (write) {
                     this.problems.push(problemAt("PTS0009", node,
-                        `${wheel} is read-only here. Change it in @simulate or store a @local value.`));
-                } else if (WHEEL_CHANGES.has(wheel)) {
-                    this.problems.push(problemAt("PTS0007", node, `Call ${wheel} in @simulate: it changes the wheel, which is the match's.`));
+                        `${part.name} is read-only here. Change it in @simulate or store a @local value.`));
+                } else if (part.of === "wheel" ? WHEEL_CHANGES.has(part.name) : Object.hasOwn(NAV_PARTS[part.of].methods, part.name)) {
+                    this.problems.push(problemAt("PTS0007", node, `Call ${part.name} in @simulate: it changes the ${part.of}, which is the match's.`));
                 }
             } else if (expr && ts.isPropertyAccessExpression(expr)) {
                 let access = expr;
@@ -1633,6 +1698,8 @@ function entityBindingOf(ent: SimEntity): Binding {
         ? { key: s.key, kind: "simulated" as const, simulated: s.cls.name }
         : s.kind === "animator"
             ? { key: s.key, kind: "component" as const, componentName: "Animator.Animated" }
+        : s.kind === "agent" || s.kind === "obstacle"
+            ? { key: s.key, kind: "component" as const, componentName: NAV_PARTS[s.kind].component }
             : {
                 key: s.key, kind: "component" as const, componentName: s.part && s.tsName === "TilemapCollider" ? s.purr : s.schemaName, ...(s.part ? { part: s.part.kept } : {}),
             });

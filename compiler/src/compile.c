@@ -302,8 +302,8 @@ static const char *part_text(const double part)
     return out.data;
 }
 
-// The host's world: `zUp` and `meter`, which the camera's text below is written by. So each is a literal, as nothing is
-// checked yet; check_settings says it of one that isn't
+// The host's world: `zUp` and `meter`, which the camera's text below is written by, and what a replay is shown by with them
+// (purr/replay_world.h). So each is a literal, as nothing is checked yet; check_settings says it of one that isn't
 static void read_frame(program *prog)
 {
     prog->meter = 1.0f;
@@ -313,6 +313,8 @@ static void read_frame(program *prog)
             const expr *value = f->default_value;
             if (!value) continue;
             if (str_eq_c(f->name, "zUp") && value->kind == E_BOOL) prog->z_up = value->bool_value;
+            if (str_eq_c(f->name, "rightHanded") && value->kind == E_BOOL) prog->right_handed = value->bool_value;
+            if (str_eq_c(f->name, "yDown") && value->kind == E_BOOL) prog->y_down = value->bool_value;
             if (!str_eq_c(f->name, "meter") || (value->kind != E_INT && value->kind != E_FLOAT)) continue;
             const float units = value->kind == E_INT ? (float)value->int_value : strtof(str_to_cstr(value->text), NULL);
             if (units > 0.0f && units - units == 0.0f) prog->meter = units;
@@ -330,7 +332,6 @@ static void read_frame(program *prog)
 // game's text, as the players' are: Purr-prefixed, so a game's own PlayerCamera is still its own.
 static bool add_player_camera(program *prog)
 {
-    read_frame(prog);
     const char *const tenths = part_text(10000.0 / (double)prog->meter), *const mm = part_text(1000.0 / (double)prog->meter);
     sb text = {0};
     sb_printf(&text, ""
@@ -446,20 +447,31 @@ static bool put_schedule(const program *prog, const char *name, const char *meas
     return ok;
 }
 
-// What the libraries declare, as JSON, with the files each of the host's languages is told it by. False after saying all
-// that one of them can't have
+// What the libraries declare, as JSON, with the files each of the host's languages is told it by, and what of it the
+// language can't have. False once what's wrong is said
 static bool print_bindings(const program *prog, const codegen_options *opts, sb *out)
 {
     shared_texts texts = {0};
-    shared_api api = {0};
+    shared_api api = {0}, nodes = {0};
     const bool script = opts->bindings_gdscript || opts->bindings_typescript;
+    size_t len = 0;
+    const char *taken = opts->bindings_taken ? read_file(opts->bindings_taken, &len) : NULL;
+    if (opts->bindings_taken && !taken) {
+        say_error("can't read '%s', the names --taken gives; check that it exists and is readable", opts->bindings_taken);
+        return false;
+    }
     if (script) {
-        shared_find(&api, prog, opts->bindings_gdscript ? SHARED_GDSCRIPT : SHARED_TYPESCRIPT);
+        shared_find(&api, prog, opts->bindings_gdscript ? SHARED_GDSCRIPT : SHARED_TYPESCRIPT, taken);
+        api.csharp_nodes = opts->bindings_csharp_nodes;
         script_api_texts(&api, &texts);
     }
     if (opts->bindings_csharp) {
         sb csharp = {0};
-        csharp_data_print(prog, &csharp, CSHARP_GODOT);
+        if (opts->bindings_csharp_nodes) {
+            shared_find(&nodes, prog, SHARED_CSHARP, taken);
+            csharp_node_texts(&nodes, &texts);
+        }
+        csharp_data_print(prog, &csharp, CSHARP_GODOT, opts->bindings_csharp_nodes ? &nodes : NULL);
         vec_push(texts, ((shared_text){"PurrShared.g.cs", csharp.data ? csharp.data : ""}));
     }
     if (diag_error_count()) return false;
@@ -484,6 +496,20 @@ static bool game_names(const str word, const void *context)
         if (text && lex_text_names(text, len, word)) return true;
     }
     return false;
+}
+
+void compile_symbols(const compile_input *inputs, const int count, const codegen_options *opts)
+{
+    lex_symbols_reset();
+    for (int i = 0; i < opts->define_count; i++) lex_define(opts->defines[i]);
+    for (int i = 0; i < count; i++) {
+        if (inputs[i].package) lex_define_package(inputs[i].package);
+    }
+    // What another language is given of the packages: a part that waits for a game to name it is there to be named
+    if (opts->declarations_only || opts->csharp_data || opts->bindings) lex_define_package("DECLARED");
+    static game_files game; // Outlives this: check reads symbols too, and a reset forgets it
+    game = (game_files){inputs, count};
+    lex_define_named(game_names, &game);
 }
 
 static bool compile_inputs_impl(const compile_input *inputs, const int count, const codegen_options *opts, sb *schedule)
@@ -514,15 +540,7 @@ static bool compile_inputs_impl(const compile_input *inputs, const int count, co
     diag_phase(NULL);
     program *prog = program_new();
     prog->startup_name = opts->scene;
-    // What every file's #if conditions read as defined: the build's own symbols, and its packages
-    lex_symbols_reset();
-    for (int i = 0; i < opts->define_count; i++) lex_define(opts->defines[i]);
-    for (int i = 0; i < count; i++) {
-        if (inputs[i].package) lex_define_package(inputs[i].package);
-    }
-    static game_files game; // Outlives this: check reads symbols too, and a reset forgets it
-    game = (game_files){inputs, count};
-    lex_define_named(game_names, &game);
+    compile_symbols(inputs, count, opts);
     unsigned stored = 0; // A file loads or lists from the server's store, whose answers' events are Purr's own code too
     bool web = false; // A file names Web.Request's types, which are Purr's own code
     unsigned scenes = 0; // ...or opens the match's scenes by their numbers
@@ -630,6 +648,7 @@ static bool compile_inputs_impl(const compile_input *inputs, const int count, co
         if (opts->dev && !embedding && (!tweaks_prelude(prog) || !inspect_prelude(prog))) return false;
     }
     if (opts->declarations_only) keep_declarations(prog);
+    read_frame(prog);
     if (embedding && (!add_embed_taps(prog) || !add_embed_players(prog))) return false;
     // ...and the player's camera: in every input there; elsewhere only its types, for a game that names it (zeros)
     const int camera_named = names_player_camera(texts, lens, count);
@@ -670,7 +689,7 @@ static bool compile_inputs_impl(const compile_input *inputs, const int count, co
     if (!named.name) named.name = path_stem(inputs[0].path);
     if (schedule && opts->csharp_data) {
         csharp_data_print(prog, schedule, opts->unity_helpers ? CSHARP_UNITY_HELPERS :
-                          opts->bindings ? CSHARP_GODOT : CSHARP_STANDALONE);
+                          opts->bindings ? CSHARP_GODOT : CSHARP_STANDALONE, NULL);
         return diag_error_count() == 0;
     }
     if (schedule && opts->unreal_api) {
@@ -701,7 +720,7 @@ static bool compile_inputs_impl(const compile_input *inputs, const int count, co
         // Even a first component-only recovery needs C#-valid types. Keep no signatures
         // from the reduced program, which lacks the game's own functions.
         sb ignored = {0};
-        csharp_data_print(prog, components_only ? &ignored : &helpers, CSHARP_UNITY_HELPERS);
+        csharp_data_print(prog, components_only ? &ignored : &helpers, CSHARP_UNITY_HELPERS, NULL);
         if (diag_error_count()) return false;
     }
     if (opts->baked_hulls && !opts->declarations_only && !opts->build_program) baked_shapes_check(prog, opts->baked_hulls);

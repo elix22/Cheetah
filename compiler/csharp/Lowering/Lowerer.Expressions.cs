@@ -140,8 +140,9 @@ namespace PurrNet.Cheetah.CSharp
             // Where a class above it goes (an argument, a field, a list of them), the entity said to be of that class:
             // a `Harvester` is a `Unit` (Identity.Inherit)
             if (info.ConvertedType is INamedTypeSymbol above && IsAbove(above, type))
-                return SaidToBe(e, above, EntityText(e));
-            return SaidToBe(e, type, EntityText(e));
+                type = above;
+            string entity = EntityText(e);
+            return AsItIs(e, type, entity) ?? SaidToBe(e, type, entity);
         }
 
         // An expression as it is written, whatever its type.
@@ -279,6 +280,9 @@ namespace PurrNet.Cheetah.CSharp
                 // `ball.radius++;` (Unity.Physics.Sizes)
                 case ExpressionSyntax one when (one is PrefixUnaryExpressionSyntax || one is PostfixUnaryExpressionSyntax) && code != null && ColliderStep(one) is string grown:
                     return grown;
+                // `agent.avoidancePriority++;` (Unity.Agents)
+                case ExpressionSyntax one when (one is PrefixUnaryExpressionSyntax || one is PostfixUnaryExpressionSyntax) && code != null && AgentStep(one) is string stepped:
+                    return stepped;
                 case PrefixUnaryExpressionSyntax u when u.IsKind(SyntaxKind.BitwiseNotExpression) && FlagsOf(u.Operand) is INamedTypeSymbol flags && !TakesBits(flags):
                     return FlagsRefused(u, "~", flags);
                 // `-2147483648` is an int in C#, and a long written so in the simulation's code: the lowest int, as
@@ -435,7 +439,7 @@ namespace PurrNet.Cheetah.CSharp
                 case SyntaxKind.FalseLiteralExpression:
                     return "false";
                 case SyntaxKind.DefaultLiteralExpression:
-                    return Material2DNull(literal) ? Material2DType() + " { }" : "default";
+                    return Material2DNull(literal) ? Material2DType() + " { }" : ZeroOf(model.GetTypeInfo(literal).ConvertedType, literal) ?? "default";
                 case SyntaxKind.NullLiteralExpression:
                     // A material that is none (Unity.Physics2D.Materials)
                     if (Material2DNull(literal))
@@ -541,6 +545,8 @@ namespace PurrNet.Cheetah.CSharp
                 if (IsUnityTime(symbol.ContainingType))
                     return UnityTimeMember(id, symbol.Name);
             }
+            if (InspectorsOwn(symbol) is string set)
+                return RefuseAt(id, "PCS0945", InspectorsWords(symbol, set));
             if (code != null && symbol != null && IdentityName(id, symbol) is string own)
                 return own;
             if (ChangingStatic(id, symbol) is string changing)
@@ -582,6 +588,8 @@ namespace PurrNet.Cheetah.CSharp
         // that is set has no declaration Purr reads, so its use is the error in any class but a simulated one.
         string ChangingStatic(ExpressionSyntax at, ISymbol symbol)
         {
+            if (PlayersProperty(at, symbol) is string players) // (Identity.Players)
+                return players;
             if (symbol == null || !symbol.IsStatic || symbol.DeclaringSyntaxReferences.Length == 0 || symbol.ContainingType == null || IsGenerated(symbol))
                 return null;
             // A static property with code: its expression, written here (Identity.Statics)
@@ -613,6 +621,8 @@ namespace PurrNet.Cheetah.CSharp
                 Report(m, "PCS0138", $"`{m}` is ambiguous or doesn't exist.");
                 return "default";
             }
+            if (InspectorsOwn(symbol) is string set) // (Lowerer.Godot.Components.cs)
+                return RefuseAt(m.Name, "PCS0945", InspectorsWords(symbol, set));
             // How many entities have a T: `FindAll<T>().Count` (Lowerer.Linq.cs)
             if (FoundCount(m) is string counted)
                 return counted;
@@ -861,6 +871,8 @@ namespace PurrNet.Cheetah.CSharp
                 {
                     Report(call, "PCS0106", Has(method, "View")
                         ? $"`{method.Name}` is a [View] method, which runs every frame by itself. Remove this call." // (a helper would be simulated code, which PCS0548 sends back to a [View])
+                        : HearsVelocity(method)
+                        ? $"`{method.Name}` can't be called directly, because it runs by itself once the agent's `Velocity` is set, with `AvoidanceEnabled` off too. Set `Velocity` in place of this call."
                         : $"`{method.Name}` can't be called directly, because the simulation runs [Simulate], [On<T>], [OnChanged], [View] and [Command] methods. Move the shared code to a helper method.");
                     return "default";
                 }
@@ -936,11 +948,21 @@ namespace PurrNet.Cheetah.CSharp
         IEnumerable<string> CallArguments(InvocationExpressionSyntax call, IMethodSymbol method, Dispatcher through = null)
         {
             var original = (method.ReducedFrom ?? method).OriginalDefinition;
-            bool own = original.DeclaringSyntaxReferences.Length > 0 && !IsGenerated(original);
-            var list = new List<string>();
             // Values a `params` takes one by one are the array C# makes of them (Lowerer.Params.cs)
-            var spread = own ? SpreadParameter(call, method, model) : null;
-            foreach (var argument in call.ArgumentList.Arguments)
+            var spread = original.DeclaringSyntaxReferences.Length > 0 && !IsGenerated(original) ? SpreadParameter(call, method, model) : null;
+            var list = HandedArguments(call.ArgumentList.Arguments, method, spread, through);
+            if (spread != null)
+                list.Add(SpreadArgument(call, method, spread));
+            return list;
+        }
+
+        // ...a constructor's too, less those `spread` takes
+        List<string> HandedArguments(SeparatedSyntaxList<ArgumentSyntax> arguments, IMethodSymbol method, IParameterSymbol spread = null, Dispatcher through = null)
+        {
+            var original = (method.ReducedFrom ?? method).OriginalDefinition;
+            bool own = IsWritten(original);
+            var list = new List<string>();
+            foreach (var argument in arguments)
             {
                 var parameter = own ? ParameterOf(argument, method) : null;
                 if (spread != null && Same(parameter, spread))
@@ -974,8 +996,6 @@ namespace PurrNet.Cheetah.CSharp
                 else
                     list.Add(Argument(argument));
             }
-            if (spread != null)
-                list.Add(SpreadArgument(call, method, spread));
             return list;
         }
 
@@ -1083,9 +1103,10 @@ namespace PurrNet.Cheetah.CSharp
             // A class under another is its component and those of the classes above it (Identity.Inherit)
             if (IsIdentity(type) && LineageCreation(creation, type, later) is string lineage)
                 return lineage;
-            if (inits.Count == 0 && later == null)
+            var fields = Starting(type, model.GetSymbolInfo(creation).Symbol as IMethodSymbol,
+                set => inits.OfType<AssignmentExpressionSyntax>().Any(a => a.Left is IdentifierNameSyntax to && to.Identifier.ValueText == set) || later != null && later.Any(l => l.Key == set));
+            if (inits.Count == 0 && later == null && fields.Count == 0)
                 return creation.Parent is ArgumentSyntax arg && IsSpawnArgument(arg) ? name : name + " { }";
-            var fields = new List<string>();
             foreach (var init in inits)
             {
                 if (init is AssignmentExpressionSyntax a && a.Left is IdentifierNameSyntax field)

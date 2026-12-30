@@ -72,7 +72,7 @@ namespace PurrNet.Cheetah.Unity
         Connected = 1,
         // It left a match, was sent out of it or couldn't join one: `number` its PurrDisconnect and `text` the words
         // said with it (a kick's message, "" for none). A match left for another this machine starts or joins isn't one. Of an
-        // open that was refused, why, with the match going on
+        // open that was refused, why, and `ok`: this machine is in its match still, with who was in it
         Disconnected = 2,
         Room = 3, // What others join the match by is `text` now: "" once it's closed, or this machine out of it
         // A player is in the match since, or no longer, on whichever machine: `number`, a purr_player_id's id. Confirmed: one
@@ -294,7 +294,7 @@ namespace PurrNet.Cheetah.Unity
     {
         internal const int RoomBytes = 64;
         internal const int TextBytes = 256;
-        public const int Size = 408;
+        public const int Size = 416;
 
         public uint state; // PurrSessionState
         public uint reason; // PurrDisconnect: why its last match ended, while it is in none (and `message`)
@@ -349,6 +349,10 @@ namespace PurrNet.Cheetah.Unity
         internal uint receivedRate;
         internal uint againRate; // Ticks a second
         internal uint aheadTicks; // Ticks this machine has run past the last confirmed one
+        // How far this machine is on its way into the match, 0 to 1, for a loading bar (purr_client_status): it never goes
+        // back while one join lasts, and is 1 in the match
+        public float joinProgress;
+        public fixed byte padEnd[4];
     }
 
     // purr_embed_said, byte for byte
@@ -483,8 +487,9 @@ namespace PurrNet.Cheetah.Unity
         public byte connected; // _JOIN: the connection to the host is made (purr_embed_network_peer): datagrams go out
         public byte moved; // The asking is of a match that changed hands: `text` is where it goes on, as its host said
         public byte migrates; // The game's matches change hands when their host goes: a host names who takes one over
-        // _JOIN: what the game passed `Session.Join`, as it said it. With `moved`, _HOST and _JOIN: what the host that
-        // went had passed purr_embed_network_place as `where`
+        // _JOIN: what the game passed `Session.Join`, as it said it. _HOST: the code `Session.Open` gave the match, "" for
+        // none (purr_embed_network_takes_codes). With `moved`, _HOST and _JOIN: what the host that went had passed
+        // purr_embed_network_place as `where`
         public fixed byte text[TextBytes];
     }
 

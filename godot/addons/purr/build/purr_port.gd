@@ -13,8 +13,9 @@ const BASES := {"Node3D": "SimulatedIdentity", "Node2D": "SimulatedIdentity2D", 
 	"AnimatableBody3D": "SimulatedAnimatableBody3D", "AnimatableBody2D": "SimulatedAnimatableBody2D",
 	"VehicleBody3D": "SimulatedVehicleBody3D", "Area3D": "SimulatedArea3D", "Area2D": "SimulatedArea2D"}
 const BODY_SIGNALS := ["body_entered", "body_exited", "area_entered", "area_exited"]
-## The `@onready` nodes the match has, so their fields keep their names
-const MATCH_NODES := ["VehicleWheel3D", "PurrCar", "CollisionShape3D", "CollisionShape2D", "CollisionPolygon2D", "RayCast3D", "RayCast2D"]
+## The `@onready` nodes the match has, so their fields keep their names: Godot's own agent too, which the match's is put in the place of
+const MATCH_NODES := ["VehicleWheel3D", "PurrCar", "CollisionShape3D", "CollisionShape2D", "CollisionPolygon2D", "RayCast3D", "RayCast2D", "PurrNavigationAgent3D", "NavigationAgent3D",
+	"NavigationObstacle3D", "NavigationRegion3D"]
 ## Godot's calls that move the node they are on
 const MOVES := ["rotate", "rotate_x", "rotate_y", "rotate_z", "rotate_object_local", "translate", "translate_object_local", "global_translate",
 	"global_rotate", "look_at", "look_at_from_position", "move_local_x", "move_local_y", "set_position", "set_rotation", "set_global_position"]
@@ -344,10 +345,14 @@ func _function(toks: Array, at: int) -> Dictionary:
 			round += 1
 		elif toks[i].text in [")", "]", "}"] and toks[i].k == "op":
 			round -= 1
-		elif round == 0 and toks[i].text == ":" and toks[i].k == "op":
+		elif round == 0 and (toks[i].text == ":" and toks[i].k == "op" or toks[i].k == "newline"):
 			break
 		i += 1
 	f.colon = i
+	if toks[i].k != "op":   # `@abstract func speed() -> float`, which has no body
+		f.body = i
+		f.to = i
+		return f
 	i += 1
 	f.body = i
 	if toks[i].k != "newline":
@@ -408,7 +413,7 @@ func _tab(path: String) -> String:
 
 
 func _class(path: String) -> String:
-	return _headers[path].name if _headers[path].name != "" else PurrGDParser._pascal(path.get_file().get_basename())
+	return _headers[path].name if _headers[path].name != "" else PurrSchema.class_of_file(path)
 
 
 # Whether a function of `path`'s changes the match, itself or in one it calls, or whether the lines of it between two tokens do
@@ -718,7 +723,7 @@ func _mark_docked(lower: Object, path: String, _problems_here: Array) -> bool:
 var _docked := {}   # "<signal><script><function>": the scene that connects it
 
 
-# `died.connect(_on_died)` in `_ready`: the match's own signal, or its body's, which the match hears by a mark. A function of
+# `died.connect(_on_died)` in `_ready`: the match's own signal, its body's or its agent's, which the match hears by a mark. A function of
 # the script it extends is named here still: a mark there would have every other script of the line hear it too
 func _mark_signals(lower: Object, path: String, _problems_here: Array) -> bool:
 	var parts := _parts(path)
@@ -735,23 +740,43 @@ func _mark_signals(lower: Object, path: String, _problems_here: Array) -> bool:
 		for s: Dictionary in f.statements:
 			var at: int = s.from + (2 if toks[s.from].text == "self" and toks[s.from + 1].text == "." else 0)
 			var words := toks.slice(at, s.to).map(func(t: Dictionary) -> String: return t.text)
-			if s.depth != 1 or words.size() != 6 or words[1] != "." or words[2] != "connect" or not functions.has(words[4]):
+			var heard := _connected(words)
+			if s.depth != 1 or heard.is_empty() or not functions.has(heard[1]):
 				continue
-			var own: bool = signals.has(words[0])
-			if not own and not (words[0] in BODY_SIGNALS and _headers[_root(path)].extends.begins_with("Simulated")):
+			var its: String = heard[0]
+			if not signals.has(its) and not _of_agent(path, its) and not (its in BODY_SIGNALS and _headers[_root(path)].extends.begins_with("Simulated")):
 				continue
-			var runs := _changes(lower, functions[words[4]][0], functions[words[4]][1])
-			if functions[words[4]][0] != path:
-				_edit(path, [[toks[s.from].pos, toks[s.to - 1].end, "Simulated.%s(%s, %s)" % ["on" if runs else "local", words[0], words[4]]]])
+			var runs := _changes(lower, functions[heard[1]][0], functions[heard[1]][1])
+			if functions[heard[1]][0] != path:
+				_edit(path, [[toks[s.from].pos, toks[s.to - 1].end, "Simulated.%s(%s, %s)" % ["on" if runs else "local", its, heard[1]]]])
 				return true
 			var start := _line_start(path, toks[s.from].pos)
 			var comments := PackedStringArray()
 			for line: String in texts[path].substr(0, start).substr(_above_comments(path, start)).split("\n", false):
 				comments.append(line.strip_edges())
 			_drop(path, [[s.line - comments.size(), s.last]])
-			_mark(path, words[4], "#@on(%s)" % words[0] + ("" if runs else " @local"), comments)
+			_mark(path, heard[1], "#@on(%s)" % its + ("" if runs else " @local"), comments)
 			return true
 	return false
+
+
+# The signal and the function of `died.connect(_on_died)`, of `agent.velocity_computed.connect(_on_velocity_computed)`, and of
+# either with `Callable(...)` round the function, as Godot's docs write it: [] for any other line
+static func _connected(words: Array) -> Array:
+	var at := words.find("connect")
+	if not at in [2, 4] or words.slice(1, at).any(func(word: String) -> bool: return word != "." and not word.is_valid_identifier()):
+		return []
+	var given := words.slice(at + 1)
+	if given.size() == 6 and given[1] == "Callable":
+		given = given.slice(2, 5)
+	return ["".join(words.slice(0, at - 1)), given[1]] if given.size() == 3 and given[0] == "(" and given[2] == ")" else []
+
+
+# Whether `agent.velocity_computed` is a signal of a PurrNavigationAgent3D that the script, or one it extends, has in a field,
+# or of the NavigationAgent3D that is one before it's made the match's
+func _of_agent(path: String, its: String) -> bool:
+	return PurrLowerAgent.SIGNALS.has(its.get_slice(".", 1)) and ([path] + _above(path)).any(func(each: String) -> bool:
+		return _parts(each).vars.any(func(v: Dictionary) -> bool: return v.name == its.get_slice(".", 0) and v.type in [PurrLowerAgent.TYPE, "NavigationAgent3D"]))
 
 
 func _process_that_changes(lower: Object, path: String, _problems_here: Array) -> bool:
@@ -1111,6 +1136,27 @@ func _kept_node(toks: Array, s: Dictionary) -> bool:
 	return false
 
 
+# Whether the match goes on with what the statements `i` to `to` make or set: a local declared among them and named after
+# them, or one from before them that they change (`dir = cam_basis * dir`, `dir.y = 0.0`)
+func _needed_after(toks: Array, f: Dictionary, i: int, to: int) -> bool:
+	var own := []
+	for s: Dictionary in f.statements.slice(i, to):
+		var name: String = toks[s.from].text
+		if name == "var":
+			own.append(toks[s.from + 1].text)
+		elif toks[s.from].k == "ident" and not name.begins_with("_") and not own.has(name) \
+				and (toks[s.from + 1].text in ASSIGNS or toks[s.from + 1].text == "." and toks[s.from + 2].text in ["x", "y", "z", "w"] and toks[s.from + 3].text in ASSIGNS):
+			return true
+	var depth: int = f.statements[i].depth
+	for j in range(to, f.statements.size()):
+		var s: Dictionary = f.statements[j]
+		if s.depth < depth:
+			break
+		if toks.slice(s.from, s.to).any(func(t: Dictionary) -> bool: return t.k == "ident" and own.has(t.text)):
+			return true
+	return false
+
+
 # The statement `i` with what must go with it into a view: the one after, or -1 where it can't be in one
 func _whole(lower: Object, path: String, f: Dictionary, i: int) -> int:
 	var toks := _toks(path)
@@ -1124,6 +1170,8 @@ func _whole(lower: Object, path: String, f: Dictionary, i: int) -> int:
 		var j := to
 		while j < f.statements.size() and f.statements[j].depth >= s.depth:
 			var end := _end_of(f.statements, j)
+			while end < f.statements.size() and f.statements[end].depth == f.statements[j].depth and toks[f.statements[end].from].text in ["elif", "else"]:
+				end = _end_of(f.statements, end)   # An `if` moves with its `else`
 			if toks.slice(f.statements[j].from, f.statements[end - 1].to).any(func(t: Dictionary) -> bool: return t.k == "ident" and t.text == toks[s.from + 1].text):
 				to = end
 			j = end
@@ -1143,6 +1191,8 @@ func _whole(lower: Object, path: String, f: Dictionary, i: int) -> int:
 		return -1
 	if toks[s.from].k == "ident" and toks[s.from + 1].text in ASSIGNS and not toks[s.from].text.begins_with("_"):
 		return -1       # A local the rest of the function goes on with
+	if _needed_after(toks, f, i, to):
+		return -1
 	if _changes(lower, path, f, s.from, f.statements[to - 1].to):
 		return -1
 	return to

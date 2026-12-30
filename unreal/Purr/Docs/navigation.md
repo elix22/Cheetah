@@ -5,8 +5,8 @@
 Simulated code finds paths over walkable ground: the shortest path between two points, the nearest walkable point, and
 whether a straight walk along the ground is blocked. Every machine gets the same path, to the bit.
 
-The ground is the navigation mesh you bake in your editor, or, for a level made in code,
-[triangles your code gives](#a-navigation-mesh-made-in-code).
+The ground is the navigation mesh you bake in your editor, or [what your code gives](#ground-your-code-gives). An
+[agent](#an-agent) walks it for you.
 
 ## The ground you bake
 
@@ -78,18 +78,180 @@ public:
 In a Blueprint they are nodes under Cheetah > Match > Navigation, with the agent and the area mask as pins. World Partition's
 levels and sublevels have their ground in the match whole.
 
-A search costs far more than a step. With many walkers, keep the corners in a field, and ask again when the goal has moved.
+A search costs far more than a step. With many walkers, use agents, which search only when they have to.
 
-What it doesn't do yet:
+## An agent
 
-- **The ground is as it was baked.** An obstacle or a new wall doesn't cut into it while the match plays.
-- **Links aren't walked**: a jump, a ladder or a door between two pieces of ground.
-- **Nothing walks by itself or steers round others.** Your code follows the corners.
+A **Purr Path Following** component walks its Actor to where you send it, with the names of an AI Controller's moves. It walks
+the Actor's **Purr Character Movement**, so add both.
 
-## A navigation mesh made in code
+```cpp
+#pragma once
 
-A level made in code gives its walkable triangles itself, to a `Navigation.NavMesh`. Up is +Y, and the triangles face up.
-Build one from a mesh (see [Procedural geometry](geometry.md)), keep it in a field, and query it each tick.
+#include "CoreMinimal.h"
+#include "Components/CapsuleComponent.h"
+#include "PurrPathFollowing.h"
+#include "Chaser.generated.h"
+
+UCLASS()
+class AChaser : public ASimulatedActor
+{
+	GENERATED_BODY()
+public:
+	UPROPERTY(EditAnywhere) TObjectPtr<AChaser> Target;
+	UPROPERTY() int32 Bites = 0;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UPurrCharacterMovement> Movement;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UPurrPathFollowing> Path;
+
+	AChaser()
+	{
+		RootComponent = CreateDefaultSubobject<UCapsuleComponent>(TEXT("Capsule"));
+		Movement = CreateDefaultSubobject<UPurrCharacterMovement>(TEXT("Movement"));
+		Path = CreateDefaultSubobject<UPurrPathFollowing>(TEXT("Path"));
+	}
+
+	SIMULATE() void Chase()
+	{
+		if (Target) Path->MoveToActor(Target, 150);
+	}
+
+	ON(MoveCompleted) void Arrived(const FMoveCompleted& Move)
+	{
+		if (Move.Result == EMoveResult::Success) Bites++;
+	}
+};
+```
+
+- **Asking for the same goal each tick goes on with the move**, so a chase asks every tick. `MoveToLocation` goes to a place,
+  and `StopMovement`, `PauseMove` and `ResumeMove` do as an AI Controller's do.
+- **The path is there in the tick you ask.** It walks the ground of the agent its capsule fits, as Unreal's AI does, or of
+  the one you name in `Agent`.
+- **In a Blueprint** its calls are nodes of the component, and Move Completed is an event of the Actor.
+
+- **A HUD or an animation reads it** on any machine as simulated code does. To send it somewhere from there, send a
+  [command](commands.md).
+
+What agents don't do yet:
+
+- **A crowd sent to one spot doesn't settle there.** It pushes and circles, so send each agent to a place of its own.
+- **They don't cross links**: a jump, a ladder or a drop between two pieces of ground.
+
+### Doors and crates
+
+A box, sphere or capsule component with **Dynamic Obstacle** on is in the way of the match's agents, as it is of Unreal's AI,
+wherever it moves. Paths lead around it, or up to it where it shuts the only way. Turned off, it lets them through:
+
+```cpp
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Components/BoxComponent.h"
+#include "NavAreas/NavArea_Null.h"
+#include "Simulated.h"
+#include "Door.generated.h"
+
+UCLASS()
+class ADoor : public ASimulatedActor
+{
+	GENERATED_BODY()
+public:
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UBoxComponent> Box;
+
+	ADoor()
+	{
+		RootComponent = Box = CreateDefaultSubobject<UBoxComponent>(TEXT("Box"));
+		Box->SetBoxExtent(FVector(100, 10, 100));
+		Box->bDynamicObstacle = true;
+		Box->SetAreaClassOverride(UNavArea_Null::StaticClass());
+	}
+
+	COMMAND(WithSender) void Push(FPlayerID Sender) { Box->bDynamicObstacle = !Box->bDynamicObstacle; }
+};
+```
+
+- **Let the ground change first.** Select the level's RecastNavMesh, set its **Runtime Generation** to **Dynamic Modifiers
+  Only**, and build paths again. With **Static**, as it is at first, nothing changes the ground. With **Dynamic**, all that
+  blocks and can move does, with no setting of its own.
+- **`NavArea_Null` is a hole.** Without it the area is `NavArea_Obstacle`: agents go around while there's another way, and
+  straight through where there's none.
+- **For a crate or any other mesh**, add a **Nav Modifier** component. Its area is `NavArea_Null` at first, and `SetAreaClass`
+  changes it.
+- **What code makes** can block too: `FMatchNavObstacle Wall; Wall.BoxExtent = FVector(200, 20, 100);` and
+  `FMatchNavigation::SetObstacle(this, Wall);`. `FMatchNavigation::RemoveObstacle(this);` takes it away. Both are nodes in a
+  Blueprint, and so are Set Area Class and Set Navigation Relevancy of a Nav Modifier.
+
+### Going around each other
+
+Tick **Use RVOAvoidance** on the Purr Character Movement of each, as on Unreal's own. It's off at first. Two that meet each
+make half the way, and one with an **Avoidance Weight** of 1 goes straight on while the others go around it: a player's.
+
+```cpp
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Components/CapsuleComponent.h"
+#include "PurrCharacterMovement.h"
+#include "Zombie.generated.h"
+
+UCLASS()
+class AZombie : public ASimulatedActor
+{
+	GENERATED_BODY()
+public:
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UPurrCharacterMovement> Movement;
+	UPROPERTY() bool bCharges = false;
+
+	AZombie()
+	{
+		RootComponent = CreateDefaultSubobject<UCapsuleComponent>(TEXT("Capsule"));
+		Movement = CreateDefaultSubobject<UPurrCharacterMovement>(TEXT("Movement"));
+		Movement->bUseRVOAvoidance = true;
+		Movement->AvoidanceConsiderationRadius = 250;
+	}
+
+	SIMULATE() void Walk()
+	{
+		Movement->SetAvoidanceEnabled(!bCharges);
+		Movement->AddMovementInput(GetActorForwardVector());
+	}
+};
+```
+
+- **It needs no Purr Path Following.** With one, they stay on the walkable ground as they go around.
+- **It steers on the ground alone**, and never one that stands still: the others go around it.
+- **Groups say who goes around whom**: Avoidance Group, Groups To Avoid and Groups To Ignore, under Advanced.
+- **In a Blueprint** the settings are variables of the component, and Set Avoidance Enabled is a node.
+
+## Ground your code gives
+
+A level made in code, a raft or a lift gives its own ground to walk. Agents walk it, and `FMatchNavigation::FindPath` finds paths
+over it. It moves and turns with its object, and goes when that is destroyed.
+
+```cpp
+UCLASS()
+class ARaft : public ASimulatedActor
+{
+	GENERATED_BODY()
+public:
+	ON(Spawned) void Build()
+	{
+		FMatchMesh Floor;
+		Floor.AddGrid(FVector::ZeroVector, FVector2D(1000, 400), FIntPoint(1, 1));
+		FMatchNavigation::SetGround(this, FMatchNavMesh::FromMesh(Floor));
+	}
+};
+```
+
+Its points are the object's own, so the mesh above lies round the raft wherever that is. Give it another mesh to change it, and
+an empty one to take it away. For what a mesh is made of, see [Procedural geometry](geometry.md).
+
+[Obstacles](#doors-and-crates) keep agents half a meter off, the radius of who walks. For wider ones say it as you give the
+ground: `FMatchNavigation::SetGround(this, Ground, 100);`.
+
+## A navigation mesh of your own
+
+To ask one mesh and no other ground, keep a `Navigation.NavMesh` in a field and query that. Up is +Y, and the triangles face
+up.
 
 In Unreal it is `FMatchNavMesh`, over an `FMatchMesh`, with Z up and lengths in centimeters. Only triangles that face up are
 walked on, so a box is its top.

@@ -244,6 +244,11 @@ namespace PurrNet.Cheetah.CSharp
                 return CarComponent;
             if (IsPurrAnimator(type))
                 return AnimatorComponent;
+            if (IsAgent(type))
+            {
+                AsksFor(type);
+                return AgentOf(type).Component;
+            }
             if (IsPurrMeshCollider(type))
             {
                 usesPurrMeshCollider = true;
@@ -262,6 +267,11 @@ namespace PurrNet.Cheetah.CSharp
 
         void Identity(ClassDeclarationSyntax syntax, INamedTypeSymbol symbol)
         {
+            if (NodeOf(symbol) != null)
+            {
+                NodeRecord(syntax, symbol); // One of a .purr file's, which Purr has (Lowerer.Godot.Components.cs)
+                return;
+            }
             if (identitiesSeen.Add(symbol))
                 Component(syntax, symbol);
             if (identitiesRefused.Contains(symbol))
@@ -607,15 +617,16 @@ namespace PurrNet.Cheetah.CSharp
             }
             // Only a handler waits: a system and a view run to their end each tick or frame, and a command in the
             // tick it arrives in
-            if (kinds[0] != "On" && kinds[0] != "OnChanged" && IsEnumerator(m.ReturnType))
+            bool velocity = HearsVelocity(m); // (a tick of its own: Unity.Agents)
+            if ((kinds[0] != "On" && kinds[0] != "OnChanged" || velocity) && IsEnumerator(m.ReturnType))
             {
-                Report(method.ReturnType, "PCS0508", $"`{m.Name}` is a coroutine, and a [{kinds[0]}] method can't wait. " + (kinds[0] == "View"
+                Report(method.ReturnType, "PCS0508", $"`{m.Name}` is a coroutine, and {(velocity ? "an [On<Events.VelocityComputed>]" : $"a [{kinds[0]}]")} method can't wait. " + (kinds[0] == "View"
                     ? "Remove [View] and start it from plain C#."
                     : "Make it `void` and start a coroutine in it: `StartCoroutine(M());`."));
                 return;
             }
             // (A [View] that waits isn't run again until it is done: Identity.Views, native-views.md)
-            bool mayWait = kinds[0] == "On" || kinds[0] == "OnChanged" || kinds[0] == "View";
+            bool mayWait = kinds[0] == "On" && !velocity || kinds[0] == "OnChanged" || kinds[0] == "View";
             if (!m.ReturnsVoid && !(mayWait && IsTask(m.ReturnType, out var value) && value == null))
             {
                 Report(method.ReturnType, "PCS0012", mayWait
@@ -635,7 +646,7 @@ namespace PurrNet.Cheetah.CSharp
                     Command(method, m);
                     break;
                 default:
-                    Entry(method, m, kinds[0] == "Simulate" ? "system" : (kinds[0] == "On" || kinds[0] == "OnChanged") ? "event" : "view");
+                    Entry(method, m, kinds[0] == "Simulate" || velocity ? "system" : (kinds[0] == "On" || kinds[0] == "OnChanged") ? "event" : "view");
                     break;
             }
         }
@@ -706,6 +717,14 @@ namespace PurrNet.Cheetah.CSharp
                 {
                     Report(p.DeclaringSyntaxReferences[0].GetSyntax(), "PCS0017", ParameterError(p, kind));
                     return null;
+                }
+                if (IsSenderObject(p)) // Who sent the command, whose object its body starts with (Identity.Players)
+                {
+                    if (kind != "command")
+                        SenderMisplaced(p, kind);
+                    else if (SenderBinding(p) is string sent)
+                        list.Add(sent);
+                    continue;
                 }
                 if (FilterFor(body, p) is string unread)
                 {
@@ -889,6 +908,8 @@ namespace PurrNet.Cheetah.CSharp
                 // A property with code that is the component's own is set as a field is
                 foreach (var property in OwnProperties(record.Type).Where(p => p.SetMethod != null))
                     state.Add(property.Name);
+                foreach (var member in record.Type.GetMembers().Where(member => InspectorsOwn(member) != null))
+                    state.Add(member.Name);
             }
             plainBodies.Clear();
             var run = new HashSet<string>(StringComparer.Ordinal);
@@ -932,8 +953,8 @@ namespace PurrNet.Cheetah.CSharp
                 {
                     var declared = m.GetDeclaredSymbol(body);
                     var method = declared as IMethodSymbol ?? (declared as IPropertySymbol)?.GetMethod;
-                    // What Purr runs is said of where it's lowered, or where it's refused
-                    if (method == null || lowered.Contains(method) || asked.Contains(method) || method.ContainingType == null || Entries.Any(k => Has(method, k)) && !MovedToPlain(method) || RefusedOverridable(method)
+                    // What Purr runs is said of where it's lowered, or where it's refused, and what purr wrote is its own
+                    if (method == null || NodeOf(method.ContainingType) != null || lowered.Contains(method) || asked.Contains(method) || method.ContainingType == null || Entries.Any(k => Has(method, k)) && !MovedToPlain(method) || RefusedOverridable(method)
                         || interfaceRefused.Contains(method) || madeCalls.Contains(method) || HeardRefused(method) || HeardRaisedPlain(method))
                         continue;
                     // A struct's methods are the simulation's values' own; a constructor of an identity is refused already
@@ -964,6 +985,7 @@ namespace PurrNet.Cheetah.CSharp
             {
                 PlainWrites(body, m, method, name, state, named);
                 PlainDestroys(body, m, method, name);
+                PlainKeeps(body, m, method, name); // (Identity.Woken)
                 PlainStatics(body, m, method, name, statically);
                 PlainRaises(body, m, method, name);
                 PlainTurns(body, m, method); // (Identity.Active.Plain)
@@ -1051,10 +1073,17 @@ namespace PurrNet.Cheetah.CSharp
                 for (var e = Strip(target); e != null;)
                 {
                     SimpleNameSyntax named = e as IdentifierNameSyntax ?? (e as MemberAccessExpressionSyntax)?.Name;
+                    if (named != null && state.Contains(named.Identifier.ValueText) && m.GetSymbolInfo(e).Symbol is ISymbol inspectors && InspectorsOwn(inspectors) is string its)
+                    {
+                        Report(named, "PCS0945", InspectorsWords(inspectors, its)); // (Lowerer.Godot.Components.cs)
+                        break;
+                    }
                     if (named != null && state.Contains(named.Identifier.ValueText) && m.GetSymbolInfo(e).Symbol is ISymbol symbol
                         && (symbol is IFieldSymbol || symbol is IPropertySymbol set && (IsAutoProperty(set) || IsOwnProperty(set))) && !symbol.IsStatic && IsIdentity(symbol.ContainingType)
                         && (FieldKind(symbol) == "state" || FieldKind(symbol) == "prefab"))
                     {
+                        if (GodotReadies(target)) // (Lowerer.Godot.Shapes.cs)
+                            break;
                         bool message = IsHostMessage(method);
                         string local = $" If `{symbol.Name}` is only for display, mark it [Local].";
                         if (MovedToPlain(method))
@@ -1252,16 +1281,17 @@ namespace PurrNet.Cheetah.CSharp
         sealed class Shape
         {
             public string Form, Type, Cs, Enum, Of;
-            public int Element = -1, Length;
+            public int Element = -1, Key = -1, Length; // (Key: a Dictionary's, whose values are the Element)
             public List<KeyValuePair<string, int>> Fields;
             public List<string> Keys;
             public List<List<string>> Formerly; // Each field's names before ([FormerlySerializedAs])
+            public List<string> Starts; // ...and what its struct starts with, in a class of the game's data (StartsFact)
         }
 
         // For each identity: its component, where its class is, its fields (the simulation's, this machine's and
         // Unity's own) as Unity serializes them, the components its entities need, whether its code reaches the
         // Transform, and the methods the simulation runs under their Purr names. Shapes and enums are as
-        // dev.purrnet.cheetah.generated's components.json has them.
+        // purr's components.json has them (compiler/cli/unity_code.h).
         string IdentitiesFile(Func<string, string> path)
         {
             var shapes = new List<Shape>();
@@ -1325,6 +1355,7 @@ namespace PurrNet.Cheetah.CSharp
                         json.Append(", \"shape\": ").Append(ShapeOf(field.Type, field.Member, shapes, enums, field.Prefab ? field.Member : null));
                         if (field.Default != null)
                             json.Append(", \"default\": ").Append(Json(field.Default));
+                        json.Append(StartsFact(field.Member, field.Type)); // ...and what a scene saved before its struct had a field leaves out (Small)
                         // A readonly PlayerID has no Inspector data. Tell the bake which arrays
                         // declare slots in code, without changing ordinary List<T> overrides.
                         if (!IsGodotHost && field.Type is IArrayTypeSymbol slots && IsPlayerID(slots.ElementType)
@@ -1350,6 +1381,8 @@ namespace PurrNet.Cheetah.CSharp
                 json.Append(TouchesKey(symbol)); // ...and the touches its handlers hear (Touches)
                 json.Append(InterfacesKey(symbol));
                 json.Append(KeepsKey(symbol, path)); // ...and whether it keeps its own object across scene loads (Identity.Statics)
+                json.Append(LeavesParentKey(symbol, path)); // ...and whether it can be out from under its parent by then (Identity.Woken)
+                json.Append(MovesSceneKey(symbol)); // ...or code moves it to another scene (Identity.Scenes)
                 json.Append(GodotShapesKey(symbol, path)); // ...and the collision shapes its code finds by path (Godot.Shapes)
                 json.Append(PlaceKey(symbol, path)); // ...and where its code has its node's own place (Godot.Nodes)
 
@@ -1400,6 +1433,8 @@ namespace PurrNet.Cheetah.CSharp
                     json.Append(", \"enum\": ").Append(Json(shape.Enum));
                 if (shape.Of != null)
                     json.Append(", \"of\": ").Append(Json(shape.Of));
+                if (shape.Key >= 0)
+                    json.Append(", \"key\": ").Append(shape.Key);
                 if (shape.Element >= 0)
                     json.Append(", \"element\": ").Append(shape.Element);
                 if (shape.Length > 0)
@@ -1408,7 +1443,7 @@ namespace PurrNet.Cheetah.CSharp
                     json.Append(", \"fields\": [").Append(string.Join(", ", shape.Fields.Select((f, k) =>
                         "{ \"name\": " + Json(f.Key) + ", \"key\": " + Json(shape.Keys[k])
                         + (shape.Formerly[k].Count > 0 ? ", \"formerly\": [" + string.Join(", ", shape.Formerly[k].Select(Json)) + "]" : "")
-                        + ", \"shape\": " + f.Value.ToString(CultureInfo.InvariantCulture) + " }"))).Append(']');
+                        + ", \"shape\": " + f.Value.ToString(CultureInfo.InvariantCulture) + (shape.Starts?[k] ?? "") + " }"))).Append(']');
                 json.Append(" }");
             }
             json.Append(shapes.Count == 0 ? "],\n" : "\n  ],\n");
@@ -1529,10 +1564,14 @@ namespace PurrNet.Cheetah.CSharp
                 return CarDriveEnum;
             if (IsPurrAnimator(symbol as ITypeSymbol))
                 return AnimatorComponent;
+            if (AgentOf(symbol as ITypeSymbol) is AgentWords agent)
+                return agent.Component;
             if (IsPurrMeshCollider(symbol as ITypeSymbol))
                 return MeshColliderComponent;
             if (IsPurrChunkViewer(symbol as ITypeSymbol))
                 return ChunkViewerComponent;
+            if (NodeOf(symbol) is string component)
+                return component;
             var of = SpaceOf(symbol);
             return of.Length == 0 ? symbol.Name : of + "." + symbol.Name;
         }
@@ -1649,6 +1688,13 @@ namespace PurrNet.Cheetah.CSharp
                 shape.Type = "Entity";
                 shape.Of = Qualified(through.OriginalDefinition);
             }
+            else if (prefab != null && IsPrefabPart(type))
+            {
+                // A prefab by a component of its root's: `public PurrRigidbody puckPrefab;`
+                shape.Form = "prefab";
+                shape.Type = IsPrefabComponent(type) ? "Prefab<" + ComponentName(type) + ">" : "Prefab";
+                shape.Of = type.Name;
+            }
             else if (IsUnityJoint(type) || IsJoint2D(type))
             {
                 // A joint the code keeps: the entity of the joint, which the code gives it (Unity.Physics.Joints.Code)
@@ -1695,6 +1741,14 @@ namespace PurrNet.Cheetah.CSharp
                     shape.Form = IsCollection(named, "List") ? "list" : "set";
                     shape.Element = ShapeOf(named.TypeArguments[0], null, shapes, enums, shape.Form == "list" ? prefab : null);
                     shape.Type = (shape.Form == "list" ? "List<" : "Set<") + shapes[shape.Element].Type + ">";
+                }
+                else if (IsGodotHost && IsCollection(named, "Dictionary"))
+                {
+                    // (which the node of a .purr component has in the Inspector: Lowerer.Godot.Components.cs)
+                    shape.Form = "map";
+                    shape.Key = ShapeOf(named.TypeArguments[0], null, shapes, enums);
+                    shape.Element = ShapeOf(named.TypeArguments[1], null, shapes, enums, prefab);
+                    shape.Type = SilentTypeName(type, prefab);
                 }
                 else
                 {
@@ -1751,7 +1805,7 @@ namespace PurrNet.Cheetah.CSharp
             }
             // One shape for one thing: two lists of entities are two shapes where one's elements are any object's and
             // the other's have a class (`Transform[] waypoints` beside `Enemy[] enemies`), though both are `List<Entity>`
-            int found = shapes.FindIndex(s => s.Form == shape.Form && s.Type == shape.Type && s.Cs == shape.Cs && s.Of == shape.Of && s.Element == shape.Element);
+            int found = shapes.FindIndex(s => s.Form == shape.Form && s.Type == shape.Type && s.Cs == shape.Cs && s.Of == shape.Of && s.Element == shape.Element && s.Key == shape.Key);
             if (found >= 0)
                 return found;
             int at = shapes.Count;
@@ -1762,12 +1816,14 @@ namespace PurrNet.Cheetah.CSharp
                 shape.Fields = new List<KeyValuePair<string, int>>();
                 shape.Keys = new List<string>();
                 shape.Formerly = new List<List<string>>();
+                shape.Starts = new List<string>();
                 // (code, which Unity saves none of, is the match's alone: Identity.Events.Code)
                 foreach (var field in ((INamedTypeSymbol)type).GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic && !f.IsConst && !f.IsImplicitlyDeclared && !KeptAsCode(f.Type)))
                 {
                     shape.Fields.Add(new KeyValuePair<string, int>(field.Name, ShapeOf(field.Type, field, shapes, enums, prefabs.Contains(field) ? field : null)));
                     shape.Keys.Add(field.Name);
                     shape.Formerly.Add(FormerNames(field));
+                    shape.Starts.Add(type.TypeKind == TypeKind.Struct ? "" : StartsFact(field, field.Type)); // (a struct's are its own maker's)
                 }
             }
             return at;

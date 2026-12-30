@@ -26,9 +26,13 @@ typedef struct unreal_game {
     bool animator;       // ...and an animator, as one a Blueprint alone sets
     bool life_spans;     // Some have an InitialLifeSpan
     bool centered;       // Some have a body with a CenterOfMassOffset
+    bool avoids;         // ...and some a Purr Character Movement with Use RVOAvoidance
+    bool obstacles;      // Some cut the NavMeshes it finds paths over: a Dynamic Obstacle, a Nav Modifier
     bool constraints;    // One that code spawns is held by a Physics Constraint of its class's
     int tick_rate, max_players;
     int timeout;         // Seconds a silent player stays
+    const char *late_joiners; // How a player joins a Consensus match under way, a member of Purr's LateJoiners. NULL for Checked,
+    int late_join_limit;      // its default, and the seconds that may take then
     bool host_migration;
     bool owners_alone;   // An Actor's owner isn't given to those attached to it
     float max_rewind;    // Seconds, 0 for none

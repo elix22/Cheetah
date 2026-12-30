@@ -121,6 +121,8 @@ static struct {
     uint32_t last_order[2][ENDS];  // The latest sent of those handed over, each way and end: one before it is late
     uint32_t longest[2][ENDS];     // The longest datagram carried, to the embed (1) or from it (0), by end
     uint32_t over;                 // Datagrams longer than a session ever sends
+    uint64_t bytes;                // Sent, both ways
+    bool ends_reliable;            // The ends say all they send arrives
 } carrier;
 
 static double chance(void)
@@ -150,6 +152,7 @@ static void carry(const bool to_embed, const uint32_t end, const void *data, con
         return;
     }
     carrier.sent++;
+    carrier.bytes += size;
     if (size > carrier.longest[to_embed][end]) carrier.longest[to_embed][end] = size;
     if (chance() < carrier.loss) {
         carrier.lost++;
@@ -202,9 +205,17 @@ static uint32_t end_receive(void *self, purr_address *from, void *data, const ui
     return 0u;
 }
 
+static bool end_reliable(void *self, const purr_address to)
+{
+    (void)self;
+    (void)to;
+    return carrier.ends_reliable;
+}
+
 static purr_transport end_transport(const uint32_t end, const uint32_t datagram)
 {
-    return (purr_transport){.self = &end_numbers[end], .send = end_send, .receive = end_receive, .datagram = datagram};
+    return (purr_transport){.self = &end_numbers[end], .send = end_send, .receive = end_receive, .datagram = datagram,
+                            .reliable = end_reliable};
 }
 
 // ---------------------------------------------------------------------------
@@ -1492,6 +1503,52 @@ PURR_TEST(embed_network_a_server_with_no_player_rewinds)
     bench_end();
 }
 
+// A join that fails before anything is sent says why, in words to show the player
+PURR_TEST(embed_network_an_address_that_is_none_is_said)
+{
+    char *argv[] = {program, (char *)"--start"};
+    said_nothing_yet();
+    bench_start(2, argv, 0.0, 0.0, 0.0);
+    PURR_REQUIRE(bench.e != NULL);
+    run(0.1);
+    const struct { const char *address, *said; } joins[] = { // None of them a name to look up. The last a dedicated server's match
+        {"http://127.0.0.1", "http://127.0.0.1"}, {"10.0.0.1:99999", "10.0.0.1:99999"}, {":7777", ":7777"},
+        {"10.0.0.1:99999/3", "10.0.0.1:99999"}};
+    for (size_t i = 0; i < sizeof joins / sizeof *joins; i++) {
+        said_nothing_yet();
+        PURR_CHECK(purr_embed_request(bench.e, PURR_REQUEST_CONNECT, joins[i].address, 7777u));
+        run(0.1);
+        char want[PURR_MESSAGE_BYTES];
+#if defined(__wasi__)
+        snprintf(want, sizeof want, "A game in a browser can't join by address. Join with a room's code.");
+#else
+        snprintf(want, sizeof want, "Can't find %s. Check the address.", joins[i].said);
+#endif
+        PURR_CHECK(status().state == PURR_SESSION_OFFLINE && status().reason == PURR_DISCONNECT_FAILED);
+        PURR_CHECK(strcmp(status().message, want) == 0 && said(want));
+    }
+#if !defined(__wasi__)
+    // A long one is cut between two letters, and what to do is said after it. A port of 0 is none
+    char typed[256] = "a", want[PURR_MESSAGE_BYTES];
+    while (strlen(typed) + 3u < sizeof typed) strcat(typed, "\xe3\x81\x82");
+    snprintf(want, sizeof want, "Can't find %.178s. Check the address.", typed);
+    PURR_CHECK(purr_embed_request(bench.e, PURR_REQUEST_CONNECT, typed, 7777u));
+    run(0.1);
+    PURR_CHECK(strcmp(status().message, want) == 0);
+    PURR_CHECK(purr_embed_request(bench.e, PURR_REQUEST_CONNECT, "127.0.0.1:0", 7777u));
+    run(0.1);
+    PURR_CHECK(strcmp(status().message, "Can't find 127.0.0.1:0. Check the address.") == 0);
+    // A dedicated server's room by a code that is none: said once, and the reason stays
+    (void)told(bench.e);
+    PURR_CHECK(purr_embed_request(bench.e, PURR_REQUEST_JOIN, "nope/3", 0u));
+    run(8.0);
+    uint32_t gone = 0;
+    for (const char *at = told(bench.e); (at = strstr(at, "gone ")) != NULL; at++) gone++;
+    PURR_CHECK(gone == 1u && strstr(status().message, "'nope' isn't a room code") != NULL);
+#endif
+    bench_end();
+}
+
 // A game's hosting mode has no call the mode has no use for: refused, saying what to change
 PURR_TEST(embed_network_a_hosting_mode_refuses_what_it_has_no_use_for)
 {
@@ -1785,7 +1842,8 @@ PURR_TEST(embed_network_under_the_least_and_none)
     PURR_CHECK(purr_embed_request(bench.e, PURR_REQUEST_JOIN, "anywhere", 0u));
     run(0.1);
     PURR_CHECK(bench.state.ask == PURR_EMBED_NETWORK_IDLE);
-    PURR_CHECK(status().state == PURR_SESSION_OFFLINE && said("game: gone Failed: \n"));
+    PURR_CHECK(status().state == PURR_SESSION_OFFLINE);
+    PURR_CHECK(said("game: gone Failed: The game's network couldn't join anywhere.\n"));
     // Said again at run time, with what it really carries: the next match opens on it
     purr_embed_network_supply(bench.e, true, 800u);
     PURR_CHECK(purr_embed_request(bench.e, PURR_REQUEST_START, NULL, 0u));
@@ -1958,6 +2016,35 @@ PURR_TEST(embed_network_waits_for_a_silent_player_as_long_as_its_program_says)
     bench_end();
 }
 
+// The bytes a match of two sends in five seconds, on a network whose program said what it sends arrives
+static uint64_t bytes_where(const bool said, const uint32_t of, const bool ends)
+{
+    char network[] = "--network", bytes[] = "0", host[] = "--host";
+    bench_start(4, (char *[]){program, network, bytes, host}, 0.02, 0.0, 0.0);
+    if (!bench.e) return 0u;
+    carrier.ends_reliable = ends;
+    run(0.1); // The match asks for the network
+    if (said) purr_embed_network_reliable(bench.e, bench.state.serial + of, true);
+    join_as(1u, 0u);
+    run(4.0);
+    PURR_CHECK(purr_client_status_of(bench.clients[1]).state == PURR_SESSION_CONNECTED);
+    const uint64_t before = carrier.bytes;
+    run(5.0);
+    const uint64_t took = carrier.bytes - before;
+    PURR_CHECK(bench.differed == 0u);
+    bench_end();
+    return took;
+}
+
+PURR_TEST(embed_network_sends_everything_once_where_both_ends_say_it_arrives)
+{
+    const uint64_t unsaid = bytes_where(false, 0u, true), once = bytes_where(true, 0u, true);
+    printf("    %.1f KB a second, and %.1f where it arrives\n", (double)unsaid / 5000.0, (double)once / 5000.0);
+    PURR_CHECK(once && once * 10u < unsaid * 9u);
+    PURR_CHECK(bytes_where(true, 0u, false) == unsaid); // The other end's connection may lose some
+    PURR_CHECK(bytes_where(true, 1u, true) == unsaid);  // Said of a match that's over
+}
+
 PURR_TEST(embed_network_a_host_says_once_that_it_refused_a_join_of_another_build)
 {
     char network[] = "--network", bytes[] = "1023", host[] = "--host";
@@ -2065,6 +2152,9 @@ PURR_TEST(embed_network_checks_who_joins_the_match_it_hosts)
     purr_embed_check check;
     PURR_REQUIRE(status().server && !status().open && status().state == PURR_SESSION_CONNECTED);
     const uint32_t host_player = status().player;
+    purr_embed_session_event event;
+    while (purr_embed_session_next(bench.e, &event)) {} // Told that it's in its match, as a game that asks every frame is
+    PURR_REQUIRE(purr_embed_player_at(bench.e, 0) == host_player);
     PURR_REQUIRE(purr_embed_proof_wanted(bench.e));
     purr_embed_prove(bench.e, (const uint8_t *)"bad", 3);
     PURR_REQUIRE(purr_embed_check_next(bench.e, &check));
@@ -2073,6 +2163,11 @@ PURR_TEST(embed_network_checks_who_joins_the_match_it_hosts)
     run(0.1);
     PURR_CHECK(!status().open && status().player == host_player && status().state == PURR_SESSION_CONNECTED);
     PURR_CHECK(status().reason == PURR_DISCONNECT_DENIED && !strcmp(status().message, "Host refused."));
+    uint32_t refused = 0; // Told as an open that was, which leaves its player in the match
+    while (purr_embed_session_next(bench.e, &event)) {
+        refused += event.kind == PURR_EMBED_SESSION_DISCONNECTED && event.ok && !strcmp(event.text, "Host refused.");
+    }
+    PURR_CHECK(refused == 1u && purr_embed_player_at(bench.e, 0) == host_player);
     PURR_CHECK(purr_embed_request(bench.e, PURR_REQUEST_OPEN, NULL, 0));
     run(0.1);
     PURR_REQUIRE(purr_embed_proof_wanted(bench.e));
@@ -2119,6 +2214,12 @@ PURR_TEST(embed_network_checks_who_joins_the_match_it_hosts)
     PURR_CHECK(purr_client_status_of(bench.clients[2]).state != PURR_SESSION_CONNECTED);
     PURR_CHECK(purr_gate_denied(gates[2]) && strcmp(purr_gate_denied(gates[2]), "Buy the game first.") == 0);
     PURR_CHECK(seen().joined == 2);
+    // A match that ends is told as one, with nobody in it
+    PURR_CHECK(purr_embed_request(bench.e, PURR_REQUEST_END, NULL, 0));
+    run(0.1);
+    uint32_t ended = 0;
+    while (purr_embed_session_next(bench.e, &event)) ended += event.kind == PURR_EMBED_SESSION_DISCONNECTED && !event.ok;
+    PURR_CHECK(ended == 1u && purr_embed_player_at(bench.e, 0) == 0u);
     bench_end();
     for (uint32_t end = 1; end <= 2; end++) purr_gate_destroy(gates[end]);
 }
@@ -2212,6 +2313,25 @@ PURR_TEST(embed_network_proves_who_its_player_is)
         run(0.1);
         PURR_CHECK(status().state == PURR_SESSION_OFFLINE && said(ends[i]));
         PURR_CHECK(bench.state.ask == PURR_EMBED_NETWORK_IDLE);
+    }
+    // Left before the program has its proof: that comes late, and goes nowhere
+    purr_embed_authenticates(bench.e, PURR_EMBED_WHO_CHECKED);
+    for (uint32_t failed = 0; failed < 2; failed++) {
+        said_nothing_yet();
+        PURR_REQUIRE(purr_embed_request(bench.e, PURR_REQUEST_JOIN, "over-there", 0u));
+        run(0.05);
+        PURR_CHECK(purr_embed_network_peer(bench.e, bench.state.serial, 0u, true));
+        bool wanted = false;
+        for (const double until = carrier.now + 5.0; !wanted && carrier.now < until; wanted = purr_embed_proof_wanted(bench.e)) {
+            purr_gate_update(gate, carrier.now);
+            step();
+        }
+        PURR_REQUIRE(wanted && purr_embed_request(bench.e, PURR_REQUEST_LEAVE, NULL, 0u));
+        run(0.1);
+        if (failed) purr_embed_prove_failed(bench.e, "Steam isn't running.");
+        else purr_embed_prove(bench.e, (const uint8_t *)"ticket 0", 8u);
+        run(0.1);
+        PURR_CHECK(status().state == PURR_SESSION_OFFLINE && status().reason == PURR_DISCONNECT_LEFT && !said("gone Denied"));
     }
     bench_end();
     purr_gate_destroy(gate);
@@ -2472,6 +2592,89 @@ PURR_TEST(embed_network_says_how_each_open_went)
     run(2.0);
     snprintf(want, sizeof want, "asked %u: Failed: No room code came in 20 seconds.", (unsigned)slow);
     PURR_CHECK(strncmp(told(bench.e), want, strlen(want)) == 0 && status().open);
+    bench_end();
+}
+
+// A network whose matches are joined by a name the game can choose has the code of Session.Open as it was written, and
+// turns an open down where another match has it: that match goes on closed. Any other network takes none
+PURR_TEST(embed_network_opens_a_match_by_the_games_code)
+{
+    char network[] = "--network", bytes[] = "0";
+    char *argv[] = {program, network, bytes, (char *)"--start"};
+    char want[600], most[PURR_NETWORK_ADDRESS_BYTES + 1];
+    const char *const in_use = "Another room has Friday Night.";
+    bench_start(4, argv, 0.0, 0.0, 0.0);
+    PURR_REQUIRE(bench.e != NULL);
+    run(0.1);
+    PURR_CHECK(strcmp(told(bench.e), "connected 1\n") == 0);
+    PURR_CHECK(purr_embed_request(bench.e, PURR_REQUEST_OPEN, "FRXDAY", PURR_PORT_UNSAID) == 0u);
+    PURR_CHECK(strstr(purr_embed_refused(bench.e), "the game's own network names its matches") != NULL);
+    PURR_CHECK(!status().open);
+
+    // Another match has it: the match goes on closed, whoever came meanwhile is out, and the open says why
+    purr_embed_network_takes_codes(bench.e, true);
+    uint32_t asked = purr_embed_request(bench.e, PURR_REQUEST_OPEN, "Friday Night", PURR_PORT_UNSAID);
+    run(0.1);
+    const uint32_t first = bench.state.serial;
+    PURR_CHECK(bench.state.ask == PURR_EMBED_NETWORK_HOST && strcmp(bench.state.text, "Friday Night") == 0 && status().open);
+    join_as(1u, 0u);
+    RUN_UNTIL(3.0, purr_client_status_of(bench.clients[1]).state == PURR_SESSION_CONNECTED);
+    PURR_CHECK(purr_client_status_of(bench.clients[1]).state == PURR_SESSION_CONNECTED);
+    (void)told(bench.e);
+    PURR_CHECK(purr_embed_network_failed(bench.e, first, PURR_DISCONNECT_DENIED, in_use));
+    run(0.1);
+    PURR_CHECK(status().state == PURR_SESSION_CONNECTED && status().server && !status().open && seen().joined - seen().left == 1);
+    PURR_CHECK(status().room[0] == '\0' && strcmp(status().message, in_use) == 0);
+    PURR_CHECK(bench.state.ask == PURR_EMBED_NETWORK_IDLE && !purr_embed_network_failed(bench.e, first, PURR_DISCONNECT_DENIED, NULL));
+    snprintf(want, sizeof want, "gone Denied: %s\n", in_use);
+    char heard[1024];
+    snprintf(heard, sizeof heard, "%s", told(bench.e));
+    PURR_CHECK(strstr(heard, want) != NULL);
+    snprintf(want, sizeof want, "asked %u: Denied: %s\n", (unsigned)asked, in_use);
+    PURR_CHECK(strstr(heard, want) != NULL);
+
+    // The same match opens by another, capitals and all, and is asked for by no third one while it has it
+    asked = purr_embed_request(bench.e, PURR_REQUEST_OPEN, "Lobby #2", PURR_PORT_UNSAID);
+    run(0.1);
+    PURR_CHECK(bench.state.serial != first && strcmp(bench.state.text, "Lobby #2") == 0);
+    PURR_CHECK(purr_embed_request(bench.e, PURR_REQUEST_OPEN, "lobby #2", PURR_PORT_UNSAID) == 0u); // Before it's there...
+    PURR_CHECK(strstr(purr_embed_refused(bench.e), "has the room Lobby #2 already, so lobby #2 isn't opened") != NULL);
+    purr_embed_network_address(bench.e, bench.state.serial, "Lobby #2");
+    run(0.1);
+    snprintf(want, sizeof want, "room Lobby #2\nasked %u: ok Lobby #2\n", (unsigned)asked);
+    PURR_CHECK(strcmp(told(bench.e), want) == 0 && status().message[0] == '\0');
+    PURR_CHECK(purr_embed_request(bench.e, PURR_REQUEST_CLOSE, NULL, 0u));
+    PURR_CHECK(purr_embed_request(bench.e, PURR_REQUEST_OPEN, "lobby #2", PURR_PORT_UNSAID) == 0u); // ...and closed
+    run(0.1);
+    PURR_CHECK(status().message[0] == '\0'); // Nothing of the one that was turned down
+    asked = purr_embed_request(bench.e, PURR_REQUEST_OPEN, "Lobby #2", PURR_PORT_UNSAID); // Its own is where it was
+    run(0.1);
+    PURR_CHECK(asked && status().open && strcmp(status().room, "Lobby #2") == 0);
+
+    // One that players couldn't be shown whole is none. The longest there is, is
+    PURR_CHECK(purr_embed_request(bench.e, PURR_REQUEST_START, NULL, 0u));
+    run(0.1);
+    PURR_CHECK(purr_embed_request(bench.e, PURR_REQUEST_OPEN, "Caf\xC3\xA9", PURR_PORT_UNSAID) == 0u);
+    PURR_CHECK(strstr(purr_embed_refused(bench.e), "can't be this match's code. Use up to 63 characters") != NULL);
+    memset(most, 'a', sizeof most);
+    most[PURR_NETWORK_ADDRESS_BYTES] = '\0';
+    PURR_CHECK(purr_embed_request(bench.e, PURR_REQUEST_OPEN, most, PURR_PORT_UNSAID) == 0u);
+    most[PURR_NETWORK_ADDRESS_BYTES - 1] = '\0';
+    PURR_CHECK(purr_embed_request(bench.e, PURR_REQUEST_OPEN, most, PURR_PORT_UNSAID));
+    run(0.1);
+    PURR_CHECK(strcmp(bench.state.text, most) == 0);
+
+    // Without one the network isn't told the last one's, and what isn't a code's fault ends the match, as it always has
+    PURR_CHECK(purr_embed_request(bench.e, PURR_REQUEST_START, NULL, 0u));
+    PURR_CHECK(purr_embed_request(bench.e, PURR_REQUEST_OPEN, NULL, PURR_PORT_UNSAID));
+    run(0.1);
+    PURR_CHECK(bench.state.ask == PURR_EMBED_NETWORK_HOST && bench.state.text[0] == '\0');
+    PURR_CHECK(purr_embed_network_failed(bench.e, bench.state.serial, PURR_DISCONNECT_FAILED, "No relay."));
+    run(0.1);
+    PURR_CHECK(status().state == PURR_SESSION_OFFLINE && !status().server);
+    // Another network says for itself whether it takes them
+    purr_embed_network_supply(bench.e, true, 0u);
+    PURR_CHECK(purr_embed_request(bench.e, PURR_REQUEST_OPEN, "FRXDAY", PURR_PORT_UNSAID) == 0u);
     bench_end();
 }
 

@@ -27,6 +27,12 @@ namespace PurrNet.Cheetah.CSharp
             ["Touched2D"] = "Box2D.Touched",
             ["Parted2D"] = "Box2D.Parted",
             ["Hit2D"] = "Box2D.Hit",
+            // ...and what an agent of Godot's is told on its way, which are its signals (Unity.Agents)
+            ["PathChanged"] = "Navigation.PathChanged",
+            ["WaypointReached"] = "Navigation.WaypointReached",
+            ["TargetReached"] = "Navigation.TargetReached",
+            ["VelocityComputed"] = VelocityComputed, // (which is no event of the match's: HearsVelocity)
+            ["NavigationFinished"] = "Navigation.PathFinished",
         };
 
         // ...of a type. Null for any other
@@ -76,6 +82,7 @@ namespace PurrNet.Cheetah.CSharp
         // [On<T>, Local] is taken (PlainTouch): the event `heard`, by the package's name, where it is a touch's
         void NoteTouchHeard(INamedTypeSymbol identity, string heard, string message = null)
         {
+            asksForAgents |= heard?.StartsWith("Navigation.", StringComparison.Ordinal) == true;
             if (identity == null || heard == null)
                 return;
             int at = heard.IndexOf(' ');
@@ -207,7 +214,7 @@ namespace PurrNet.Cheetah.CSharp
         // `new Events.Touched()`: a touch is what the physics found. Null for any other type
         string TouchedCreation(BaseObjectCreationExpressionSyntax creation, INamedTypeSymbol type) =>
             TouchHeard(type) != null
-                ? RefuseAt(creation, "PCS0533", $"`new Events.{type.Name}()` isn't allowed, because only the physics creates it. Receive it in `[On<Events.{type.Name}>] void On{type.Name}(Events.{type.Name} t)`.")
+                ? RefuseAt(creation, "PCS0533", $"`new Events.{type.Name}()` isn't allowed, because only {(TouchHeard(type).StartsWith("Navigation.", StringComparison.Ordinal) ? "an agent" : "the physics")} creates it. Receive it in `[On<Events.{type.Name}>] void On{type.Name}(Events.{type.Name} t)`.")
                 : null;
 
         // ---- Heard on this machine, as plain C# (an instance's [On<T>, Local]: Identity.Views, PlainEntry) ----

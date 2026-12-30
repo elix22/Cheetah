@@ -176,6 +176,11 @@ namespace PurrNet.Cheetah.CSharp
                 }
                 view.Event = heardType;
                 view.Verified = Has(m, "Verified");
+                if (TouchHeard(heardType) == VelocityComputed && (view.Verified || m.Parameters.Any(p => Has(p, "Verified"))))
+                {
+                    Report(syntax.Identifier, "PCS0553", $"`{m.Name}` runs every frame, as this machine shows the match, so there is nothing confirmed to wait for. Remove [Verified].");
+                    return;
+                }
             }
             for (int i = 0; i < m.Parameters.Length; i++)
             {
@@ -236,7 +241,8 @@ namespace PurrNet.Cheetah.CSharp
             {
                 if (IsPurrApi(view.Event) && EmbeddedEvents.Contains(view.Event.Name))
                     EmbedTap(view.Event.Name, view.Verified, EntityLifecycleEvents.Contains(view.Event.Name) ? Qualified(m.ContainingType) : null);
-                HeardNow(syntax, m, view);
+                if (TouchHeard(view.Event) != VelocityComputed) // (every frame's, with what the frame shows)
+                    HeardNow(syntax, m, view);
             }
             plainViews.Add(view);
         }
@@ -417,7 +423,8 @@ namespace PurrNet.Cheetah.CSharp
         // A body the view is handed is read: a property set or a call that returns nothing (`rb.AddForce(...)`,
         // `rb.velocity = ...`) changes the match's body, which plain C# can't, and is said where it is written. (A
         // PurrAnimator's setters are this machine's own in a [View]; so is a wheel's mesh,
-        // and `wheel.GetWorldPose(out p, out r)` returns nothing and only reads; a controller's `Move` says what it met)
+        // and `wheel.GetWorldPose(out p, out r)` returns nothing and only reads; a controller's `Move` says what it met, and an
+        // agent's `SetDestination` whether it can go)
         bool OwnUnchanged(MethodDeclarationSyntax syntax, IMethodSymbol m)
         {
             var bodies = m.Parameters.Where(p => IsViewOwn(p.Type) && !IsPurrAnimator(p.Type)
@@ -431,13 +438,13 @@ namespace PurrNet.Cheetah.CSharp
                 {
                     AssignmentExpressionSyntax set => set.Left,
                     InvocationExpressionSyntax call when model.GetSymbolInfo(call).Symbol is IMethodSymbol called
-                        && (IsPurrController(called.ContainingType) || called.ReturnsVoid && (!IsWheel(called.ContainingType) || ChangesWheel(called))) => call.Expression,
+                        && (IsPurrController(called.ContainingType) || TellsAgent(called) || called.ReturnsVoid && (!IsWheel(called.ContainingType) || ChangesWheel(called))) => call.Expression,
                     _ => null,
                 };
                 if (!(Strip(target) is MemberAccessExpressionSyntax member) || member.Name.Identifier.Text == "wheelMesh" || !(model.GetSymbolInfo(Strip(member.Expression)).Symbol is IParameterSymbol p)
                     || !bodies.Any(b => SymbolEqualityComparer.Default.Equals(b, p)))
                     continue;
-                if (IsGodotHost && (node is InvocationExpressionSyntax
+                if (IsGodotHost && !IsAgent(p.Type) && (node is InvocationExpressionSyntax
                     ? !(member.Name.Identifier.Text is "ApplyCentralImpulse" or "ApplyImpulse" or "ApplyTorqueImpulse"
                         or "ApplyCentralForce" or "ApplyForce" or "ApplyTorque" or "MoveAndSlide" or "SetCollisionLayerValue" or "SetCollisionMaskValue")
                     : !(member.Name.Identifier.Text is "LinearVelocity" or "AngularVelocity" or "Velocity" or "Position"
@@ -518,6 +525,7 @@ namespace PurrNet.Cheetah.CSharp
                     "Send" => "sends a match event",
                     "Spawn" => local ? "makes a local entity" : "makes an entity",
                     "AddComponent" or "RemoveComponent" => "changes the entity",
+                    "SetGround" or "SetObstacle" or "RemoveObstacle" when IsPutOnObject(original) => "changes the entity",
                     "GiveOwnership" or "RemoveOwnership" => "changes the entity's owner",
                     "Add" or "Remove" when original.ContainingType.Name == "EntityOperations" => local ? "changes a local entity" : "changes an entity",
                     "Destroy" when original.Parameters.Length == 1 && original.Parameters[0].Type is INamedTypeSymbol t && IsEntityType(t) => "destroys an entity",
@@ -567,6 +575,10 @@ namespace PurrNet.Cheetah.CSharp
             {
                 if (EnabledOf(set.Left, model) is INamedTypeSymbol script)
                     return $"`{Brief(set)}` turns the simulated `{script.Name}` on or off, which {view} can't do. Put it in {simulation}.";
+                // An agent's or an obstacle's setting, through a field (one handed to the view is OwnUnchanged's)
+                if (Strip(set.Left) is MemberAccessExpressionSyntax its && model.GetSymbolInfo(its).Symbol is ISymbol setting && AgentTypeOf(its, setting, model) is INamedTypeSymbol agent
+                    && model.GetSymbolInfo(Strip(its.Expression)).Symbol is IFieldSymbol held && IsIdentity(held.ContainingType) && FieldKind(held) == "state")
+                    return $"`{Brief(set)}` changes the match's {KeptNoun(agent)}, which {view} can't do. Put it in {simulation}.";
                 if (Strip(set.Left) is MemberAccessExpressionSyntax place && TransformPlaces.Contains(place.Name.Identifier.ValueText)
                     && model.GetSymbolInfo(place).Symbol is IPropertySymbol placed && IsUnity(placed.ContainingType) && placed.ContainingType.Name == "Transform" && SimulatedObject(place.Expression, model))
                     return Moved(set);

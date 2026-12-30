@@ -55,6 +55,7 @@ Box3D.RegisterShapes (once)
 Box3D.RemoveJoints (once)
 Box3D.Report (once)
 Box3D.RollWheels (once)
+Box3D.SayMeshAlone (per entity, in C)
 Box3D.SealHistory (once, in C)
 Box3D.Simulate (once)
 Box3D.SpendTargets (per entity): across threads
@@ -67,4 +68,4 @@ Box3D.Weigh (per entity, in C)
 Box3D.WriteWheelParts (per entity, in C)
 Box3D.WriteWheels (per entity, in C)
 Looker_Look (per entity): across threads
-Switcher_Switch (per entity): on one thread: it edits Box3D.CollisionFilter through its World, on any entity, and calls UnityColliderOn, which reads Box3D.CollisionFilter through the World
+Switcher_Switch (per entity): on one thread: it edits Box3D.CollisionFilter through its World, on any entity, and it looks at components it has just added

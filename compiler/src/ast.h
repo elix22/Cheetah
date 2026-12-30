@@ -392,6 +392,7 @@ typedef struct field {
     // ...and code reads where the entity it names is, which kept those entities' Transforms and no other's: what
     // writes the match from outside its code puts no entity with none in it (embed_codegen.inc)
     bool places;
+    bool names_part;     // Some prefab's text has it name an entity of its own tree: a just spawned one's names another (made.c)
     bool form_run, form_asked; // purrMachine_<Name> or purrTree_<Name>: code runs it, or only restarts, resets or reads it
     struct prefab_numbers *last_numbers; // This field's last checked numeric initializer (prefab_check.inc)
     double precision;     // [Precision], on a TrackedTransform: the metres of a step; 0 for its default
@@ -995,6 +996,17 @@ typedef struct decl {
     bool tried;           // Components: some code calls world.TryGet of it, so generated C has its helper
     bool world_set_used;  // Components: World.Set needs the owned-value/active-binding helper
     bool world_held;      // Components: read through the World by what code that holds a changed copy runs (parallel.c, find_world_held)
+    bool made_looked;     // Components: code asks for it of an entity it has just spawned (expr.made)
+    struct decl *made_by; // ...and the [Made] function that says what it starts as, which such a look runs first (made.h)
+    bool made_in;         // Code: a run that looks at what it spawned gets to it (made.h)
+    bool sees_made;       // ...and it makes such a call, itself or in what it calls
+    bool made_started;    // Async functions: one can start for an entity the code that starts it has just spawned (made.h)
+    bool made_run;        // Systems, views, handlers and async functions: such a call can find what their runs spawned, so each says where its Spawns start
+    bool added_looked;    // Components: code asks for it of an entity it may have added it to (expr.added)
+    bool added_through;   // ...and one read through an Entity<T> of it
+    bool added_changing;  // ...and one changed through an Entity<T> of it
+    bool sees_added;      // Code: it makes such a call, itself or in what it calls
+    bool tick_end;        // Components: [TickEnd]: the code that adds it has it at the tick's end, as all other code
     bool rows_held;       // Components: some loop's rows are read after code that holds one has changed it. Code: such a loop is in it, or in what it calls (held_rows.inc)
     bool above_read;      // Transform: some code reads where an entity is by the walk up from it, which takes each one's (hierarchy_codegen.inc)
     bool world_edit_used; // Components: world.Edit needs its helper, which finds an active binding or loads the row
@@ -1414,6 +1426,13 @@ typedef struct decl {
     comp_mask touches, touches_beyond;
     bool changes_visibility;
     VEC(comp_mask) makes;
+    // ...and of what it changes, for whose inputs a player is told (settle_inputs): something of the entity it runs for,
+    // or of others, those that have all of one of `changes` as far as its references say (none: any), and who sees the
+    // one it runs for, others (a group's audience among them), and what it makes
+    bool changes_own;
+    VEC(comp_mask) changes;
+    bool hides_own, hides_others;
+    VEC(comp_mask) hides_made;
 
     // Systems in the tick, from analyze_parallelism
     VEC(system_wait) waits;       // Earlier systems it must wait for: every one that's its own, and the first few through others
@@ -1539,6 +1558,9 @@ typedef enum builtin_call {
 // (sets_groups)
 enum { VISIBILITY_RECEIVER = 1, VISIBILITY_MUT = 2, VISIBILITY_WORLD = 4, VISIBILITY_COMPONENT = 8, VISIBILITY_STORAGE = 16,
        VISIBILITY_LOGGED = 32 };
+
+// expr.added: the component the call names, the T of the Entity<T> its entity is, and a SetParent's parent's
+enum { ADDED_NAMED = 1, ADDED_THROUGH = 2, ADDED_PARENT = 4 };
 
 // How a constructor call builds its value.
 typedef enum ctor_form {
@@ -1849,6 +1871,15 @@ struct expr {
     // A World read (held_reads.inc): HELD_READ_FIRST where the system's own code gets to it before it can have changed
     // the copy it holds, HELD_READ_LATE where it may have. 0 in code nothing was worked out of: as LATE
     unsigned char held_read;
+    // A World call, CALL_TRANSFORM or CALL_SCENE_OF whose entity can be one the run of the code has just spawned: where it has
+    // no row yet, the call goes to its Spawn, in the queue (made.h)
+    bool made;
+    // ADDED_* bits. Such a call, or a change to an entity: the run of the code may have added what it asks for to the entity
+    // by then, and it goes to the Add, in the queue (made_adds.inc)
+    unsigned char added;
+    // ...of a change (Add, Remove, SetParent): the entity can be one the run of the code has just made, which knows by itself
+    // whether that has the T (made.h)
+    unsigned char made_through;
     bool world_previous;  // CALL_WORLD: world.GetPrevious, TryGetPrevious, HasPrevious: `name` is Get, TryGet or Has, of the tick's start (previous_codegen.inc)
     bool local_world;     // CALL_SPAWN, CALL_ADD, CALL_REMOVE, CALL_DESTROY and CALL_SEND: in the local world
     // A World call's or an entity method's entity is an Entity<T> whose entity isn't known to have T: the T, which
@@ -2091,6 +2122,7 @@ struct stmt {
     // at once (settle_row_loops in check.c; row_loop_why in codegen.c adds what only code generation knows, and
     // is what everything asks). It stays a foreach: nothing that reads `parallel` or S_PARALLEL sees it.
     bool row_loop;
+    bool adds_beyond; // ...and a step can ask for what another step, or the code before the loop, added to an entity (made.h)
     const char *rows_why;
     loc rows_why_at;
     // ...and for one whose steps could: what they change of the code around them (above), in the order found
@@ -2118,6 +2150,16 @@ struct stmt {
 // Program
 
 typedef VEC(comp_mask) mask_list;
+
+// Entities a player's input can have to do with, by what the code that takes inputs does and leads to: those `code`
+// runs for, or with none those it makes or changes (program.input_works)
+typedef struct input_work {
+    const decl *code;
+    bool takes;    // `code` takes the input of the player whose entity it runs for
+    comp_mask own; // ...and uses these of it, of the components some player may lack
+    comp_mask with; // With no `code`: those made with these components, and hidden as they are
+    bool changed;   // ...or those that have them, which it changes (decl.changes)
+} input_work;
 
 // A use of a reference nothing on its path tested (untested.h), the first of each reference in its code: for an editor
 typedef struct untested_use {
@@ -2150,6 +2192,8 @@ typedef struct change_site {
     const struct expr *spawn;
     bool local;
     const struct decl *of; // With neither: the entity is an Entity<of>'s, so one of those that can hold `of`
+    const struct expr *entity; // The entity as the code writes it, in the text of `code`: with neither, what a function's
+    const struct decl *code;   // calls hand it is followed once all the code is checked (changes_reached.inc)
 } change_site;
 
 typedef VEC(change_site) change_sites;
@@ -2164,7 +2208,11 @@ typedef struct parent_site {
     bool local;
     loc at;
     const struct decl *child_of, *parent_of; // As change_site.of
+    const struct expr *child, *parent;       // ...and as its entity and its code
+    const struct decl *code;
 } parent_site;
+
+typedef VEC(parent_site) parent_site_list;
 
 // Where code reaches an entity's Transform otherwise than by a filter or a query that names it: a World call of
 // Transform (Get, Has, TryGet, Set, Edit and those of the tick's start), world.LocalToWorld and ParentToWorld, a
@@ -2294,9 +2342,13 @@ typedef struct program {
     VEC(str) move_words;
     // Whose entity each Scene.Move moves, its parent's side empty: a scene's container or its own entity, which
     // are parent_sites once every type is known (link_moves)
-    VEC(parent_site) move_sites;
+    parent_site_list move_sites;
     decl *preparation_order;
     bool uses_prepared;
+    bool sees_made;   // Some code looks at an entity it has just spawned (made.h)
+    bool made_beneath[2]; // ...and for what is under one that has a row, where it can have put what it spawned (local_world)
+    bool made_over[2];    // ...or where it can have taken it from, to put it under what it spawned
+    bool sees_added;  // ...or asks for a component it has just added
     bool uses_givens; // Some function has a `given` clause or is a dispatch, or some call has an `at` (given.inc)
     bool changes_world; // Some call is an Edit or a Set of a component: a query's row may be read after it (given.inc)
     int trees; // The `tree` statements parsed so far: each one's nodes are a constant with its number in its name
@@ -2443,8 +2495,18 @@ typedef struct program {
     // Some Add, Remove, Destroy, Snap or SetParent is of an Entity<T>'s entity not known to have its T, in the
     // match's world [0] or the local one [1]: its commands say which T (codegen.c, "through")
     bool through_changes[2];
+    bool lets_go;            // Something says DestroyAlone
     change_sites removes;      // Every Remove, likewise
-    VEC(parent_site) parent_sites; // Every place an entity is given a parent
+    // In a match that hides state: what of a player's a recipient must see to be told that player's input
+    // (settle_inputs in visibility_check.inc). `input_uses`: the components some player may lack that the code that
+    // takes inputs uses of entities it doesn't run for. `input_hides`: that code changes who sees what of any, so all
+    // of a player's counts. `input_of_server`: some of it runs for no entity, and takes the server's input
+    VEC(input_work) input_works;
+    comp_mask input_uses;
+    bool input_hides;
+    bool input_of_server;
+    bool input_cameras; // Something reads any player's camera (PurrPlayerCamera.Of), whatever it runs for
+    parent_site_list parent_sites; // Every place an entity is given a parent
     // Per archetype: 1 + the parent_site that can put its entities under an entity that holds a Transform, now or
     // once either has moved to another archetype, or 0 where nothing can: their position is their localPosition
     VEC(int) under;
@@ -2502,6 +2564,7 @@ typedef struct program {
     decl *view_time;
     uint32_t max_players;      // maxPlayers, or 0 where it isn't set: PURR_PLAYERS_DEFAULT
     uint32_t timeout;          // timeout, in seconds, or 0 where it isn't set: PURR_TIMEOUT_DEFAULT
+    int late_join;             // lateJoiners and lateJoinLimit as purr_game.late_join has them, or 0 where neither is set
     const expr *title;         // title, the text it's set to, or NULL
     const expr *app_id;        // appId, likewise
     const expr *version;       // version, likewise
@@ -2510,6 +2573,8 @@ typedef struct program {
     bool owners_alone;         // propagateOwnership = false: an owner is its entity's alone, not its children's too
     bool z_up;                 // zUp: the host's world is z up and looks along x, as Unreal's
     float meter;               // meter: how many of the game's units one is, 1 where not said
+    bool right_handed;         // rightHanded: its z goes the other way than Unity's, as Godot's and Three.js's
+    bool y_down;               // yDown: its y goes down, as Godot's 2D
     loc host_migration_at;
     bool delay_prediction;     // prediction = Prediction.Delay: clients never predict (purr_prediction)
     bool owned_prediction;     // Prediction.Owned: predict owned entities and descendants
@@ -2517,6 +2582,7 @@ typedef struct program {
     bool debug_views;          // debugViews: hosts show their debug views when asked
     bool ticks_alongside;      // ticksAlongsideViews: the host's ticks run beside the frames that draw
     decl *prediction;          // The built-in enum Prediction
+    decl *late_joiners;        // The built-in enum LateJoiners
     // Shards (`settings { shards = true; reach = 64; }`)
     VEC(uint16_t) heap_ids; // The ids of the match's heaps, ascending from 0, the match's own: its slots (purr/heap.h)
     bool shards;

@@ -6,6 +6,7 @@
 #include "IPlacementModeModule.h"
 #include "Misc/App.h"
 #include "Misc/CoreDelegates.h"
+#include "Misc/EngineVersionComparison.h"
 #include "Misc/Paths.h"
 #include "Modules/ModuleManager.h"
 #include "PropertyEditorModule.h"
@@ -19,6 +20,7 @@
 #include "PurrMakeSimulated.h"
 #include "PurrMessages.h"
 #include "PurrModule.h"
+#include "PurrObstacles.h"
 #include "PurrOptimizedPlay.h"
 #include "PurrPackage.h"
 #include "PurrPlayerSpawner.h"
@@ -41,6 +43,15 @@
 
 #define LOCTEXT_NAMESPACE "Purr"
 
+static FSimpleMulticastDelegate& PostEngineInit()
+{
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+	return FCoreDelegates::OnPostEngineInit;
+#else
+	return FCoreDelegates::GetOnPostEngineInit();
+#endif
+}
+
 /** Builds the match as Play is pressed, and fetches the plugin's purr as the editor opens, with its progress in the status bar. */
 class FPurrEditorModule : public IModuleInterface
 {
@@ -61,11 +72,12 @@ public:
 		UPurrMatch::Starting = [this](UPurrMatch& Match, bool bAlone) { Starts(Match, bAlone); };
 		UPurrMatch::LocalServer = IsRunningCommandlet() ? nullptr : &LocalServer;
 		FEditorDelegates::PrePIEEnded.AddRaw(this, &FPurrEditorModule::Ending);
+		Edited = FCoreUObjectDelegates::OnObjectPropertyChanged.AddStatic(&FPurrObstacles::Edited);
 		Reload.OnBuilt = [this] { Built(); };
 		UPurrMatch::Edits = IsRunningCommandlet() ? nullptr : &Edits;
 		if (!IsRunningCommandlet())
 		{
-			FCoreDelegates::GetOnPostEngineInit().AddRaw(this, &FPurrEditorModule::Begin);
+			PostEngineInit().AddRaw(this, &FPurrEditorModule::Begin);
 		}
 		if (!IsRunningCommandlet() && FSlateApplication::IsInitialized())
 		{
@@ -104,6 +116,7 @@ public:
 				FGlobalTabmanager::Get()->UnregisterNomadTabSpawner(Tab);
 			}
 		}
+		FCoreUObjectDelegates::OnObjectPropertyChanged.Remove(Edited);
 		FCoreUObjectDelegates::OnObjectPropertyChanged.RemoveAll(this);
 		USelection::SelectionChangedEvent.RemoveAll(this);
 		FTSTicker::RemoveTicker(Greys);
@@ -112,7 +125,7 @@ public:
 		FEditorDelegates::EndPIE.RemoveAll(this);
 		Reload.End();
 		Shared.End();
-		FCoreDelegates::GetOnPostEngineInit().RemoveAll(this);
+		PostEngineInit().RemoveAll(this);
 		FTSTicker::RemoveTicker(Ticker);
 		if (bBegan)
 		{
@@ -419,6 +432,7 @@ private:
 
 	const FName Category = "PurrNetCheetah"; // Of Place Actors
 	FTSTicker::FDelegateHandle Ticker, Greys;
+	FDelegateHandle Edited;
 	int32 Greyed = 0; // As FollowGreyed last found it
 	FProgressNotificationHandle Bar;
 	bool bBegan = false;

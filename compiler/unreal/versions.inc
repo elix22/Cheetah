@@ -121,7 +121,7 @@ static unsigned does(const lowering *l, const method *m)
     return does_too(l, (method *)(uintptr_t)m);
 }
 
-static bool changes_match(const unsigned done) { return done & (N_SETS | N_PLACE_SET | N_BODY_SET | N_ANIMATOR_SET | N_WORLD_SET); }
+static bool changes_match(const unsigned done) { return done & (N_SETS | N_PLACE_SET | N_BODY_SET | N_ANIMATOR_SET | N_WORLD_SET | N_JUMP); }
 
 // Whether `m` is given its Actor's body whatever class it's of: by a line of its own, or one of what it calls by name
 static bool has_body_too(method *m)
@@ -381,11 +381,11 @@ static void put_any_methods(lowering *l)
                 put(l, (loc){0}, "");
             }
             // The last one's class too where the target's type names none: whose it reaches is the schedule's to know
-            if (k + 1 < p->cases.count || (p->seen->face && one->of && one->runs)) sb_printf(&cases, STR_FMT ": %s%s", STR_ARG(one->of->name), runs, k + 1 < p->cases.count ? ", " : "");
+            if (k + 1 < p->cases.count || (p->seen->face && one->of && one->runs)) sb_printf(&cases, "%s: %s%s", part_name(one->of), runs, k + 1 < p->cases.count ? ", " : "");
             else sb_put(&cases, runs);
         }
         say_method(l, m, p->name);
-        put(l, m->at, "%s %s(%s) given (%s purrTarget) = %s;", gives, p->name, takes.data, p->seen->face ? "Entity" : text("Entity<" STR_FMT ">", STR_ARG(p->seen->name)), cases.data);
+        put(l, m->at, "%s %s(%s) given (%s purrTarget) = %s;", gives, p->name, takes.data, p->seen->face ? "Entity" : text("Entity<%s>", part_name(p->seen)), cases.data);
         put(l, (loc){0}, "");
     }
 }

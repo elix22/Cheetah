@@ -112,6 +112,7 @@ namespace MatchTransportTests
             Assert.AreEqual(solo.player, runner.status.player);
             var refusedAt = runner.status.verifiedTick;
             yield return Until(() => runner.status.verifiedTick > refusedAt, 30, "the solo match to keep ticking");
+            Assert.AreEqual(1, Session.players.Count, "the host is in Session.players after the refused Open");
 
             DoorAuth.word = "open";
             Assert.IsTrue(runner.Request(PurrRequest.Open), "as the game's Session.Open()");
@@ -119,6 +120,7 @@ namespace MatchTransportTests
             Assert.AreEqual(solo.match, runner.status.match);
             Assert.AreEqual(solo.player, runner.status.player);
             Assert.AreEqual(1, heard.Count, "only the refused Open was heard");
+            Assert.AreEqual(1, Session.players.Count, "the host is in Session.players once the match is open");
             role.Write($"room {runner.room}");
             yield return Until(() => Said("roster 2 joined 0 left"), Role.Patience, "the player whose word is right to join");
             Assert.IsTrue(Said("the store is down"), "what the check threw is said in the host's Console");
@@ -237,8 +239,9 @@ namespace MatchTransportTests
         {
             var address = Environment.GetEnvironmentVariable("PURR_MATCH_SERVER");
             if (string.IsNullOrEmpty(address)) Assert.Ignore("PURR_MATCH_SERVER names no server: unity/tests/transports.mjs starts one");
+            var port = uint.Parse(Environment.GetEnvironmentVariable("PURR_MATCH_PORT"), CultureInfo.InvariantCulture);
             yield return Play(null, null, 300);
-            yield return Joins(() => Assert.IsTrue(runner.Request(PurrRequest.Connect, address)), () => runner.Request(PurrRequest.Leave),
+            yield return Joins(() => Assert.IsTrue(runner.Request(PurrRequest.Connect, address, port)), () => runner.Request(PurrRequest.Leave),
                 "The server couldn't check this player. Try again.", () => runner.state == PurrSessionState.Offline, "roster 1 joined 0 left", "roster 1 joined 0 left");
         }
     }

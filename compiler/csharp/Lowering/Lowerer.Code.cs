@@ -66,6 +66,9 @@ namespace PurrNet.Cheetah.CSharp
                 code = Known(getter);
                 lowered.Add(getter.OriginalDefinition);
             }
+            // ...and so is a constructor that makes a value (Lowerer.Small.cs)
+            else if (node is ConstructorDeclarationSyntax making && model.GetDeclaredSymbol(making) is IMethodSymbol maker)
+                code = Known(maker);
         }
 
         void Code(ClassDeclarationSyntax syntax, INamedTypeSymbol symbol)
@@ -133,18 +136,19 @@ namespace PurrNet.Cheetah.CSharp
             }
             else if (kind == "event")
             {
-                handled = parameters.FirstOrDefault(p => IsEvent(p.Type));
+                if (EventMismatched(method, eventType, parameters, out handled))
+                    return;
                 if (eventType == null && handled == null && message == null)
                 {
                     Report(syntax.Identifier, "PCS0013", $"`{method.Name}` has no event type. Write `[On<Damage>] void {method.Name}(Damage d)` or `[On<Events.Spawned>] void {method.Name}()`.");
                     return;
                 }
-                if (eventType != null && handled != null && !Same(handled.Type, eventType))
+                var heardType = eventType ?? handled?.Type;
+                if (TouchHeard(heardType) == VelocityComputed) // (a static one of this machine's, native: every other is a tick, or plain C#)
                 {
-                    Report(handled.DeclaringSyntaxReferences[0].GetSyntax(), "PCS0013", $"`{method.Name}` is marked `[On<{EventDisplay(eventType)}>]`, so its parameter must be `{EventDisplay(eventType)}`, not `{EventDisplay(handled.Type)}`.");
+                    Report(syntax.Identifier, "PCS0519", $"`[On<{EventDisplay(heardType)}>, Local]` must be on an instance method of the agent's node, but `{method.Name}` is static. Move it to the node's class.");
                     return;
                 }
-                var heardType = eventType ?? handled?.Type;
                 // `Events.Enabled` and `Events.Disabled` are C#'s names for an object's own turn, which Purr has no event of:
                 // heard as a moment of the SimulatedIdentity on the object (MessageOf), and by no method of none
                 if (message == null && heardType != null && IsPurrApi(heardType) && heardType.Name is "Enabled" or "Disabled")
@@ -176,6 +180,11 @@ namespace PurrNet.Cheetah.CSharp
                     Reach(heardType);
                 TouchHanded(syntax, method, parameters);
                 TouchedHanded(syntax, method, handled, partedName); // A touch in Unity's words (Lowerer.Touches.cs)
+            }
+            else if (HearsVelocity(method))
+            {
+                if (!VelocityHanded(syntax, method, parameters)) // (Unity.Agents)
+                    return;
             }
             else if (Has(method, "Local"))
             {
@@ -248,6 +257,16 @@ namespace PurrNet.Cheetah.CSharp
             ActiveCopies(syntax, method, message); // Its copies for an object turned on or off (Identity.Active)
         }
 
+        // The event a handler takes, which is the one it is marked with: true, said, for another
+        bool EventMismatched(IMethodSymbol method, INamedTypeSymbol eventType, List<IParameterSymbol> parameters, out IParameterSymbol handled)
+        {
+            handled = parameters.FirstOrDefault(p => IsEvent(p.Type));
+            if (eventType == null || handled == null || Same(handled.Type, eventType))
+                return false;
+            Report(handled.DeclaringSyntaxReferences[0].GetSyntax(), "PCS0013", $"`{method.Name}` is marked `[On<{EventDisplay(eventType)}>]`, so its parameter must be `{EventDisplay(eventType)}`, not `{EventDisplay(handled.Type)}`.");
+            return true;
+        }
+
         // What Purr hands code: components, singletons, the input, Time/Session/Devices, rows, the World.
         string BindingParameter(IParameterSymbol p, string kind)
         {
@@ -258,8 +277,10 @@ namespace PurrNet.Cheetah.CSharp
                 return Query(query.TypeArguments[0], p.Name, at, WrittenRowFields(p), p);
             if (Has(p, "Sender"))
             {
-                if (!IsPurr(p.Type, "PlayerID"))
-                    Report(at, "PCS0027", $"[Sender] must be on a `PlayerID` parameter: `[Sender] PlayerID {p.Name}`.");
+                if (kind != "command")
+                    SenderMisplaced(p, kind);
+                else if (!IsPurr(p.Type, "PlayerID"))
+                    Report(at, "PCS0027", $"[Sender] must be on a `PlayerID`, or on the simulated class of the player's object: `[Sender] PlayerID {p.Name}`.");
                 return "PlayerID " + p.Name;
             }
             if (IsMarked(p.Type) && !IsRow(p.Type) || (p.Type is INamedTypeSymbol t && IsPurrApi(t) && t.IsValueType))
@@ -675,6 +696,7 @@ namespace PurrNet.Cheetah.CSharp
             TouchPrelude(depth + 1);
             ActivePrelude(syntax, depth + 1); // Whether a turn's copy runs, and a Start held back (Identity.Active)
             BufferPrelude(syntax, depth + 1); // The lists its NonAlloc queries fill (Unity.Physics.Buffers)
+            SenderPrelude(syntax, depth + 1); // The object of whoever sent the command (Identity.Players)
             // A parameter the code assigns to is a local that starts as what was passed, as it is in C#: the
             // parameter keeps its name (a call may name it), and the code reads and writes the local
             var copied = copiedParameters;
@@ -784,10 +806,12 @@ namespace PurrNet.Cheetah.CSharp
             DataBody(body);
             // A list handed, made where it is handed, to a method that changes it (Lowerer.Collections.Methods.cs)
             CollectionArguments(body);
+            WorkedOutAfter(body); // (Lowerer.Data.Order.cs)
             NamedRefused(body);
             // One list with two names, and what is changed of a copy (Lowerer.Collections.Shared.cs)
             SharedStores(body);
             ChangedCopies(body);
+            CopiedRows(body);
             foreach (var target in Writes(body))
             {
                 // A field of an identity is the entity's, wherever the reference to it is kept: the name it is
@@ -830,7 +854,7 @@ namespace PurrNet.Cheetah.CSharp
                 // A parameter that names an object, given another object: the reference is what every read of it
                 // in the method is written from, so the one the method works on is a local the code names
                 else if (symbol is IParameterSymbol named && named.RefKind == RefKind.None && IsIdentity(named.Type) && Strip(target) is IdentifierNameSyntax
-                         && !Same(named, entityParameter) && (context == "function" || context == "method"))
+                         && !Same(named, entityParameter) && (context == "function" || context == "method" || IsSenderObject(named)))
                 {
                     Report(target, "PCS0015", $"You can't assign another `{named.Type.Name}` to the parameter `{named.Name}`. Use a local: `var current = {named.Name};`");
                 }

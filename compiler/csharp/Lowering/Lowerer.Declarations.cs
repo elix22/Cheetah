@@ -33,8 +33,8 @@ namespace PurrNet.Cheetah.CSharp
                 foreach (var setting in attribute.NamedArguments.Where(s => s.Key == "authenticator"))
                     Authenticator(setting.Value.Value as INamedTypeSymbol, attrSyntax);
                 var settings = attribute.NamedArguments.Where(s => s.Key != "authenticator").ToArray();
-                if (settings.Length == 0)
-                    continue;
+                // The project's settings give way to an attribute whatever it sets, so an authenticator alone is written as
+                // the block it is, an empty one (compiler/cli/unity_match.inc, Godot's purr_build_csharp.gd)
                 From(attrSyntax);
                 Line(0, "settings");
                 Line(0, "{");
@@ -102,7 +102,7 @@ namespace PurrNet.Cheetah.CSharp
             var parts = data ? symbol.DeclaringSyntaxReferences.Select(r => r.GetSyntax()).OfType<TypeDeclarationSyntax>().ToList() : new List<TypeDeclarationSyntax> { syntax };
             foreach (var constructor in parts.SelectMany(part => part.Members).OfType<ConstructorDeclarationSyntax>())
             {
-                // C# 10's parameterless constructor is what lets fields have initializers: those are the defaults.
+                // C# 10's parameterless constructor is what lets fields have initializers: those are what `new` starts with.
                 if (constructor.ParameterList.Parameters.Count == 0 && (constructor.Body == null || constructor.Body.Statements.Count == 0) && constructor.ExpressionBody == null)
                     continue;
                 if (constructor.Modifiers.Any(m => m.IsKind(SyntaxKind.StaticKeyword)))
@@ -110,7 +110,9 @@ namespace PurrNet.Cheetah.CSharp
                 // One that only sets fields from what it is handed is a function that makes the value (Lowerer.Small.cs)
                 if (model.GetDeclaredSymbol(constructor) is IMethodSymbol made && MakerOf(made) is MadeBy maker)
                 {
-                    if (maker.Why != null)
+                    if (constructor.ParameterList.Parameters.Count == 0)
+                        Report(constructor.Identifier, "PCS0003", $"The constructor of `{symbol.Name}` takes no parameters, so it has to be empty in simulated code. Set starting values where the fields are declared: `{StartingValue(constructor)}`.");
+                    else if (maker.Why != null)
                         Report(constructor.Identifier, "PCS0003", $"The constructor of `{symbol.Name}` {maker.Why}. {MakerAdvice} Use `new {symbol.Name} {{ ... }}` instead.");
                     continue;
                 }
@@ -242,7 +244,11 @@ namespace PurrNet.Cheetah.CSharp
             else if (def != null)
                 value = DefaultValue(member, type, def, syntax);
             else if (initializer != null)
+            {
                 value = TagFieldDefault(member, initializer) ?? DefaultExpression(initializer);
+                if (StartsInConstructor(member.ContainingType)) // (said where one is made: Lowerer.Small.cs)
+                    value = null;
+            }
             if (value != null)
                 text.Append(" = ").Append(value);
             From(syntax);

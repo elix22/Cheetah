@@ -41,6 +41,11 @@ static func is_current() -> bool:
 	return _built()[0] == _game() and FileAccess.file_exists(FOLDER.path_join(_program()))
 
 
+## Whether the last build has the game's check of who joins beside it, which the server asks
+static func has_check() -> bool:
+	return FileAccess.file_exists(FOLDER.path_join(_program().get_basename() + ".authenticator"))
+
+
 static func _built() -> PackedStringArray:
 	var said := (FileAccess.get_file_as_string(BUILT) if FileAccess.file_exists(BUILT) else "").split("\n")
 	return said if said.size() == 2 else PackedStringArray(["", ""])
@@ -53,8 +58,8 @@ static func _program() -> String:
 # Which game Play has: its library is another file after each build that changed it, game-<n> with the greatest n
 static func _game() -> String:
 	var newest := ""
-	for file in DirAccess.get_files_at(PurrRunner.DEFAULT_FOLDER):
-		if file.begins_with("game-") and file.get_extension() in ["dll", "so", "dylib"] and int(file) > int(newest):
+	for file in DirAccess.get_files_at(PurrRunner.DEFAULT_FOLDER):   # (int() takes the "-" of "game-6.dll" for a minus)
+		if file.begins_with("game-") and file.get_extension() in ["dll", "so", "dylib"] and int(file.trim_prefix("game-")) > int(newest.trim_prefix("game-")):
 			newest = file
 	return FileAccess.get_sha256(PurrRunner.DEFAULT_FOLDER.path_join(newest)) if newest != "" else ""
 
@@ -112,7 +117,7 @@ func _start() -> void:
 		args.append("--local")
 	if _runner.tick_rate > 0:
 		args.append_array(["--tick-rate", str(_runner.tick_rate)])
-	if PurrAuthentication.named() == "":
+	if not has_check():
 		args.append("--anonymous")
 	_last.clear()
 	_connecting = _joins

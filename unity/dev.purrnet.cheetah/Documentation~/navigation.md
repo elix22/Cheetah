@@ -5,8 +5,8 @@
 Simulated code finds paths over walkable ground: the shortest path between two points, the nearest walkable point, and
 whether a straight walk along the ground is blocked. Every machine gets the same path, to the bit.
 
-The ground is the navigation mesh you bake in your editor, or, for a level made in code,
-[triangles your code gives](#a-navigation-mesh-made-in-code).
+The ground is the navigation mesh you bake in your editor, or [what your code gives](#ground-your-code-gives). An
+[agent](#an-agent) walks it for you.
 
 ## The ground you bake
 
@@ -69,18 +69,108 @@ public class Cart : SimulatedIdentity
 
 A NavMesh Surface on a simulated object, or under one, moves and turns with it.
 
-A search costs far more than a step. With many walkers, keep the corners in a field, and ask again when the goal has moved.
+A search costs far more than a step. With many walkers, use agents, which search only when they have to.
 
-What it doesn't do yet:
+## An agent
 
-- **The ground is as it was baked.** An obstacle or a new wall doesn't cut into it while the match plays.
-- **Links aren't walked**: a jump, a ladder or a door between two pieces of ground.
-- **Nothing walks by itself or steers round others.** Your code follows the corners.
+A **PurrNavMeshAgent** walks its object to where you send it, as Unity's `NavMeshAgent` does, with the same names and defaults.
+Right-click a `NavMeshAgent` in the Inspector and choose **Make Simulated** to swap it, or use **Add Component**.
 
-## A navigation mesh made in code
+```csharp
+public class Chaser : SimulatedIdentity
+{
+    public Transform target;
+    public int bites;
 
-A level made in code gives its walkable triangles itself, to a `Navigation.NavMesh`. Up is +Y, and the triangles face up.
-Build one from a mesh (see [Procedural geometry](geometry.md)), keep it in a field, and query it each tick.
+    [Simulate]
+    void Chase(PurrNavMeshAgent agent)
+    {
+        if (target == null) return;
+        agent.SetDestination(target.position);
+        if (agent.remainingDistance < 1.5f) bites++;
+    }
+}
+```
+
+- **The path is there in the tick you ask**, so what the agent says of it is right at once. `corners` is the whole path.
+- **It moves the object itself.** On an object with a dynamic body, make the body kinematic, or turn `updatePosition` off
+  and move the object by the agent's `desiredVelocity`.
+
+- **Agent Type** is whose NavMesh it walks, by its name in the Navigation window.
+- **Agents go around each other.** `agent.avoidancePriority = enraged ? 0 : 50;` sends an angry boss straight through the
+  crowd: 0 matters most, and others step aside for it. It's **Priority** in the Inspector. **Quality**
+  (`obstacleAvoidanceType`) is how many others an agent minds at once, and with **None** it goes straight on.
+- **One you just made can be sent at once**: `wolf.GetComponent<PurrNavMeshAgent>().SetDestination(den);` works on the line
+  after `var wolf = Instantiate(wolfPrefab);`, and so does everything else of the agent.
+
+- **A HUD or an animation reads it** on any machine as simulated code does. To send it somewhere from there, send a
+  [command](commands.md).
+
+What agents don't do yet:
+
+- **A crowd sent to one spot doesn't settle there.** It pushes and circles, so send each agent to a place of its own.
+- **They don't cross links**: a jump, a ladder or a drop between two pieces of ground.
+
+### Doors and crates
+
+A **NavMesh Obstacle** is in the way of the match's agents, as it is of Unity's. Add Unity's own to a door or a crate, also to
+one that's only scenery, and tick **Carve**. Paths then lead around it, or up to it where it shuts the only way. Turned off,
+it lets them through:
+
+```csharp
+using PurrNet;
+using PurrNet.Cheetah;
+using UnityEngine;
+using UnityEngine.AI;
+
+public class Door : SimulatedIdentity
+{
+    [SerializeField] NavMeshObstacle blocks;
+    public bool open;
+
+    [Command]
+    public void Push([Sender] PlayerID sender = default)
+    {
+        open = !open;
+        blocks.enabled = !open;
+    }
+}
+```
+
+- **Leave Carve off for what keeps moving**, such as a cart. Agents steer around it as they do around each other.
+- **Agents find a new path by themselves** as a door shuts or opens. With **Auto Repath** off, your code says when:
+  `if (agent.isPathStale) agent.SetDestination(goal);`.
+- **What code makes** can have one too:
+  `Navigation.SetObstacle(this, new Navigation.Obstacle { size = new Vector3(2, 2, 1), carving = true });`. It has the names
+  and defaults of Unity's, and `Navigation.RemoveObstacle(this);` takes it away.
+- **Somebody who falls can lie in the way.** Give them an obstacle that's off, and turn it on once the agent is off:
+  `agent.enabled = false; body.enabled = true;`.
+
+## Ground your code gives
+
+A level made in code, a raft or a lift gives its own ground to walk. Agents walk it, and `Navigation.FindPath` finds paths
+over it. It moves and turns with its object, and goes when that is destroyed.
+
+```csharp
+public class Raft : SimulatedIdentity
+{
+    [On<Events.Spawned>]
+    void Build()
+    {
+        var floor = new Geometry.Mesh();
+        floor.AddGrid(Vector3.zero, new Vector2(10f, 4f), Vector2Int.one);
+        Navigation.SetGround(this, Navigation.NavMesh.FromMesh(floor));
+    }
+}
+```
+
+Its points are the object's own, so the mesh above lies round the raft wherever that is. Give it another mesh to change it, and
+an empty one to take it away. For what a mesh is made of, see [Procedural geometry](geometry.md).
+
+## A navigation mesh of your own
+
+To ask one mesh and no other ground, keep a `Navigation.NavMesh` in a field and query that. Up is +Y, and the triangles face
+up.
 
 The first corner is the start projected onto the mesh. On open ground a direct path usually
 has just two corners, the start and the goal. A turn can lie on a tile edge, and adjacent corners
@@ -128,7 +218,7 @@ public class Walker : SimulatedIdentity
 }
 ```
 
-Unity's own `NavMeshAgent`, and the rest of `UnityEngine.AI`, stay outside simulated code.
+Unity's own `NavMeshAgent`, and the rest of `UnityEngine.AI`, move only this machine's copy of an object.
 
 ## What it answers
 

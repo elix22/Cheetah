@@ -8,6 +8,7 @@ has the same bits on every machine. Hand it to a mesh collider to make it the gr
 `Navigation.NavMesh` to walk AI over it (see [Navigation](navigation.md)).
 
 ```gdscript
+# On a StaticBody3D: that is the body the mesh collides as
 class_name Island
 extends SimulatedIdentity
 
@@ -61,16 +62,16 @@ Welding joins only vertices whose normals, uvs and tangents are equal as well as
 by one (each with uvs from 0 to 1) never weld. A navigation mesh needs no weld: it joins triangles where their corners
 meet ([A grid with blocked cells](navigation.md#a-grid-with-blocked-cells)).
 
-A triangle's front is the side from which its corners go counterclockwise.
-
-The engine draws the clockwise side as the front: to draw the mesh on this machine, read each triangle's indices
-backwards, or call `FlipWinding()` on a copy.
+A triangle's front is the side from which its corners go counterclockwise. Godot draws the clockwise side as the front:
+to draw the mesh on this machine, read each triangle's indices backwards, and keep its normals as they are.
 
 ## The mesh as a collider
 
 Only a static body can have a mesh collider. Dynamic and kinematic bodies collide with it. Set it again whenever the
 mesh changes, or clear it.
 
+- Put the script on a `StaticBody3D`. On a plain `Node3D` the mesh has no body, so everything falls through it, and the
+  Output panel says so.
 - `PurrMeshCollider.set_mesh(node, mesh)` sets it on a `StaticBody3D` (`set_triangles(node, vertices, indices)` from
   your own lists), and `PurrMeshCollider.clear(node)` removes it.
 - To spawn pieces of ground, make a scene with a `SimulatedIdentity` root, a `StaticBody3D` child and a

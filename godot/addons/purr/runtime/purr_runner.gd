@@ -24,6 +24,14 @@ enum HostingMode {
 	SINGLE_PLAYER,    ## One player and no network. Session.start() starts the match, and nobody can join it
 }
 
+## How this machine joins a Consensus match that's under way
+enum LateJoiners {
+	PROJECT_SETTING, ## Project Settings > Cheetah > Late Joiners, or `[assembly: Settings]` in a C# game that has one
+	CHECKED,         ## Plays every tick since the start itself, so a cheater can't give it a false state. If that would take longer than `late_join_limit`, it takes a player's copy instead
+	ALWAYS_CHECKED,  ## Never takes a copy, however long the join takes
+	NEVER_CHECKED,   ## Takes a player's copy right away, for the fastest joins
+}
+
 ## Who runs the game's matches. Read as the game starts.
 @export var hosting_mode := HostingMode.PROJECT_SETTING
 ## The PurrLay region for new Consensus rooms, like `france`. Empty uses the project's setting, or the region that
@@ -58,6 +66,28 @@ var correction_smoothing := float(ProjectSettings.get_setting(CORRECTION_SMOOTHI
 		correction_smoothing = value
 		if simulation:
 			simulation.correction_smoothing(value)
+## How this machine joins a Consensus match that's under way, over Project Settings > Cheetah > Late Joiners. It applies to
+## the next join, so a game can always check its ranked matches and never those among friends.
+##   Purr.late_joiners = PurrRunner.LateJoiners.ALWAYS_CHECKED
+var late_joiners := LateJoiners.PROJECT_SETTING:
+	set(value):
+		late_joiners = value
+		_say_late_join()
+## With LateJoiners.CHECKED, how many seconds this machine may take to play the match from its start before it takes a
+## player's copy instead: 1 to 3600. Set `late_joiners` to CHECKED first: the others have no limit.
+var late_join_limit := 20:
+	set(value):
+		if value < 1 or value > 3600:
+			push_error("Purr: late_join_limit takes 1 to 3600 seconds, not %d. For no limit, set late_joiners to PurrRunner.LateJoiners.ALWAYS_CHECKED." % value)
+			return
+		if late_joiners != LateJoiners.CHECKED:
+			push_error("Purr: late_join_limit is only used with PurrRunner.LateJoiners.CHECKED, and late_joiners is %s. Set late_joiners to CHECKED first." % LateJoiners.find_key(late_joiners))
+			return
+		late_join_limit = value
+		_say_late_join()
+## Runs the simulation on its own thread, so a slow tick doesn't hold up the frame. What you see is one frame later, or
+## more while ticks are slow. Has no effect on the web. Starts as Project Settings > Cheetah > Separate Thread.
+var separate_thread := bool(ProjectSettings.get_setting(SEPARATE_THREAD_SETTING, false))
 var _network: PurrUdpNetwork   # while godot_network is on: before_frame, after_frame, close
 
 ## Emitted every frame, after the match's state was read.
@@ -94,6 +124,8 @@ var hosts_found: Array[String]:
 var _authentication := PurrAuthentication.new()
 ## What a PurrAnimator answers this machine's own code, GDScript's and C#'s
 var _animators := preload("res://addons/purr/runtime/animator_shown.gd").new(self)
+## ...and a PurrNavigationAgent3D
+var _agents := preload("res://addons/purr/runtime/agent_shown.gd").new(self)
 var _guest_frame_us := -1
 var _asked := {}        # Each request made with ask() that isn't over yet, by its number: what hears how it went
 var _asked_early: Array[Array] = []   # ...and those made before the game runs (_too_early): [kind, text, number, told]
@@ -151,6 +183,8 @@ const REGION_SETTING := "cheetah/region"
 const DESYNC_CHECK_SETTING := "cheetah/debug/desync_check"
 ## Project Settings > Cheetah > Correction Smoothing, which an exported game carries
 const CORRECTION_SMOOTHING_SETTING := "cheetah/correction_smoothing"
+## Project Settings > Cheetah > Separate Thread, which an exported game carries
+const SEPARATE_THREAD_SETTING := "cheetah/separate_thread"
 const TIME_TRAVEL_SETTING := "cheetah/debug/time_travel_seconds"
 
 
@@ -165,6 +199,12 @@ static func hosting_of(own: HostingMode) -> HostingMode:
 		return own
 	var saved := int(ProjectSettings.get_setting(HOSTING_SETTING, HOSTING_DEFAULT)) + 1
 	return (saved if saved > HostingMode.PROJECT_SETTING and saved <= HostingMode.SINGLE_PLAYER else HOSTING_DEFAULT + 1) as HostingMode
+
+
+# As purr_embed_late_join takes it
+func _say_late_join() -> void:
+	if simulation:
+		simulation.late_join({LateJoiners.CHECKED: late_join_limit, LateJoiners.ALWAYS_CHECKED: -1, LateJoiners.NEVER_CHECKED: -2}.get(late_joiners, 0))
 
 
 # The game's command line, its hosting mode before what `arguments` says. Each mode is said: the embed's own is Consensus
@@ -183,6 +223,8 @@ func _words() -> PackedStringArray:
 		where = str(ProjectSettings.get_setting(REGION_SETTING, "")).strip_edges()
 	if where != "":
 		words.append_array(["--region", where])
+	if late_joiners != LateJoiners.PROJECT_SETTING:   # Set before the game starts, which may join a match by itself
+		words.append_array(["--late-joiners", {LateJoiners.ALWAYS_CHECKED: "always", LateJoiners.NEVER_CHECKED: "never"}.get(late_joiners, str(late_join_limit))])
 	return words + arguments
 
 
@@ -203,6 +245,7 @@ func _after_build_frame() -> void:
 
 func _open_match() -> void:
 	_animators.next_game()
+	_agents.next_game()
 	var copies := other_copies()
 	if copies != "":
 		push_error(copies)
@@ -454,6 +497,7 @@ var _views_script: GDScript
 var _shown_unplayed := {}
 ## Extra event names from godot.json (e.g. C# [On<T>, Local] events) that view_want should deliver
 var _extra_events: Array = []
+var _csharp_safe := false   # ...and whether some C# hears how an agent's node is to go (_hear_safe)
 ## What the simulation's code asks of the player's camera and screen (godot.json's `screen`):
 ## the sampler worked out each frame, the local singleton it fills, its numbers, and whether the missing camera was said
 var _screen_script: GDScript
@@ -476,6 +520,7 @@ var _slot_scene_id := PackedInt32Array()
 var _slot_part_node := PackedInt32Array()
 var _slot_part_parent: Array = []
 var _slot_part_root := PackedInt32Array()   # the slot of the scene's root it is a part of
+const PART_SCENE := 65536   # PurrLower.PART_SCENE
 var _slot_scale3: Array = []
 var _slot_scale2: Array = []
 var _slot_has_entity := PackedByteArray()
@@ -549,10 +594,12 @@ var _scene_root: Node
 var _scene_shown: Node   # the scene the match's nodes were found in, which this machine's code may leave
 var _level_nodes := {}   # what godot.json says of it: `nodes` and `components`
 ## The scenes simulated code changes to (godot.json's `levels`): how many, the one shown by
-## its number in Godot.Levels (0: the main scene), and the entity of the match's copy shown ("" before the first)
+## its number in Godot.Levels (0: the main scene), and the entity of the match's copy shown ("" before the first), with
+## the match it is of (`match` in `status`): another's entities are no copy of these
 var _levels: Array = []
 var _level := 0
 var _level_key := ""
+var _level_match := 0
 ## The match's scenes changed to by this machine's own code (get_tree().change_scene_to_file outside the match), each
 ## said once
 var _hand_changed := {}
@@ -644,12 +691,14 @@ func _find_nodes(folder: String, changing_level := false) -> void:
 			_hear_here(s)
 	_data.write = _write_field
 	_data.key = _convert_val
+	_data.component = _component_of
 	_data.read(data.get("data", {}))
 	for sig: String in _data.signals():   # the extension emits every signal but those named here itself, and its values are the match's
 		if not _system_signals.has(sig):
 			_system_signals[sig] = {}
 	_of_csharp = data.get("host", "") == "godot-csharp"
 	_turns = data.get("turns", false)
+	_pixels = float(data.get("pixels", 0))
 	_load_screen(data.get("screen", {}))
 	_collect_watched_classes()
 
@@ -709,6 +758,9 @@ func _hear_here(s: int) -> void:
 # The signal an attribute names: the node's own (its body's, for a component without it), the whole match's or an events
 # autoload's
 func _signal_here(body: Node, node: Node, one: Dictionary) -> Signal:
+	if one.has("agent"):   # ...or its PurrNavigationAgent3D's
+		var agent := _agent_of(body)
+		return Signal(agent, one.on) if agent != null else Signal()
 	match one.of:
 		"":
 			var on := node if node.has_signal(one.on) else body
@@ -809,26 +861,43 @@ func _index_level(scene: Node, data: Dictionary, top := "") -> void:
 
 
 # A join snapshot can contain authored nodes from a level this machine never showed. Only the kept
-# branch enters the tree. Resolve it by its baked source id, even if the current level has the same path.
-func _restore_kept(source: int) -> void:
+# branch enters the tree: from the node, or from the one above it that comes too (`came`: the source ids of its copy of the
+# level in this step). One taken from what it lay on, by a node that was kept, comes without that.
+# Resolve it by its baked source id, even if the current level has the same path: that level's own nodes stay the ones
+# `_index` finds. Gives where in `_nodes` the branch's are, by source id.
+func _restore_kept(source: int, came: Dictionary) -> Dictionary:
 	for level in _levels:
-		for entry in level.get("nodes", []):
+		var entries: Array = level.get("nodes", [])
+		for entry in entries:
 			if int(entry.get("id", -1)) != source:
 				continue
-			var top: String = entry.path.get_slice("/", 0)
+			var up := int(entry.get("parent", -1))
+			while up >= 0 and entries[up].path != "." and came.has(int(entries[up].get("id", -1))):
+				entry = entries[up]
+				up = int(entry.get("parent", -1))
+			var top: String = entry.path
 			if top == "." or top == "":
-				return   # The level root is never a kept node (PGD0114).
+				return {}   # The level root is never a kept node (PGD0114).
 			var packed := load(level.path) as PackedScene
 			if packed == null:
-				return
+				return {}
+			var kept := {}
 			var scene := packed.instantiate()
 			var branch := scene.get_node_or_null(NodePath(top))
 			if branch != null:
+				var before := _index.duplicate()
 				_index_level(scene, level, top)
+				for id: int in _index:
+					if _index[id] != before.get(id, -1):
+						kept[id] = _index[id]
+				for id: int in kept:
+					if before.has(id) and _entry_of(_level_nodes.get("nodes", []), id) >= 0:
+						_index[id] = before[id]
 				_clear_scene_owner(branch, scene)
 				_reparent_node(branch, get_tree().root)
 			scene.free()
-			return
+			return kept
+	return {}
 
 
 # An off-tree scene keeps ownership through remove_child. Preserve owners inside the kept branch.
@@ -837,6 +906,15 @@ static func _clear_scene_owner(node: Node, scene: Node) -> void:
 		node.owner = null
 	for child in node.get_children():
 		_clear_scene_owner(child, scene)
+
+
+# The node's PurrNavigationAgent3D, GDScript's or C#'s: null for none
+static func _agent_of(node: Node) -> Node:
+	for child in node.get_children():
+		var script := child.get_script() as Script
+		if script != null and (script.resource_path.ends_with("/purr_navigation_agent_3d.gd") or script.resource_path.ends_with("/PurrNavigationAgent3D.cs")):
+			return child
+	return null
 
 
 # Resolve a static view once when the slot is filled. Bound arguments follow the event's own.
@@ -857,6 +935,10 @@ func _bind_system_views(slot: int, node: Node, cls: String) -> void:
 					if child is PurrAnimator:
 						args.append(child)
 						break
+			elif type == "PurrNavigationAgent3D":
+				var agent := _agent_of(node)
+				if agent != null:
+					args.append(agent)
 		if args.size() != plan.types.size():
 			continue
 		var fn: Callable = plan.callable.bindv(args)
@@ -918,12 +1000,16 @@ func _load_screen(screen: Dictionary) -> void:
 # Each frame before the match's: this machine's current Camera3D, which every input carries, as
 # the platform wants one said on every engine: metres, and the degrees its turn has in YXZ order as one looking along its
 # +z (Godot's looks along its -z: its basis times half a turn about its own y); the vertical field of view and half the
-# orthogonal view's height, converted where the camera keeps its width. With no current camera the last one's is kept
+# orthogonal view's height, converted where the camera keeps its width. With no current camera the last one's is kept.
+# A 2D match has its canvas's view instead
 func _sample_camera(viewport: Viewport, size: Vector2) -> void:
 	if schema != _camera_schema:
 		_camera_schema = schema
 		_camera_sent = schema != null and schema.type_named("PurrCameraNow") >= 0
 	if not _camera_sent:
+		return
+	if _pixels > 0.0:
+		_sample_canvas(viewport, size)
 		return
 	var cam := viewport.get_camera_3d()
 	if cam == null:
@@ -938,6 +1024,22 @@ func _sample_camera(viewport: Viewport, size: Vector2) -> void:
 		height = height / aspect
 	simulation.player_camera(p.x, p.y, p.z, rad_to_deg(turned.x), rad_to_deg(turned.y), rad_to_deg(turned.z), fov, aspect,
 			cam.near, cam.far, height, cam.projection == Camera3D.PROJECTION_ORTHOGONAL)
+
+
+## How many pixels a metre of the match is, 0 for one in 3D (godot.json's `pixels`)
+var _pixels := 0.0
+
+# A 2D match's camera is its canvas, wherever a Camera2D or the game's own code has put it: an orthogonal view from ten
+# metres in front of the game along +z, whose up is the screen's (y goes down, so one that isn't turned is half a turn round)
+func _sample_canvas(viewport: Viewport, size: Vector2) -> void:
+	var seen := viewport.get_canvas_transform().affine_inverse()
+	var middle := seen * (size * 0.5) / _pixels
+	var up := seen.basis_xform(Vector2(0.0, size.y * -0.5)) / _pixels
+	var right := seen.basis_xform(Vector2(size.x * 0.5, 0.0)) / _pixels
+	if up.is_zero_approx():
+		return
+	simulation.player_camera(middle.x, middle.y, -10.0, 0.0, 0.0, rad_to_deg(atan2(-up.x, up.y)), 0.0, right.length() / up.length(),
+			0.0, 20.0, up.length(), true)
 
 
 # Half a turn about y: a camera looking along its -z as one looking along its +z, up still its +y
@@ -957,6 +1059,7 @@ func _sample_screen(viewport: Viewport, mouse: Vector2) -> void:
 
 
 func _collect_watched_classes() -> void:
+	_component_fields.clear()
 	_watched_set.clear()
 	_watched_set["Godot.ProcessMode"] = true   # each node's `process_mode`, in a game that disables any
 	for i in _nodes.size():
@@ -1005,9 +1108,7 @@ func _collect_watched_classes() -> void:
 func _add_script_chain(script: Script) -> void:
 	var s := script
 	while s != null:
-		var cname := s.get_global_name()
-		if cname == "" and s.resource_path != "":
-			cname = s.resource_path.get_file().get_basename().to_pascal_case()
+		var cname := PurrSchema.class_of(s)
 		if cname != "":
 			_watched_set[cname] = true
 			_class_scripts[cname] = s
@@ -1023,8 +1124,14 @@ func want_event(event_name: String) -> void:
 
 # An event some class hears, by the match's own name for it: C# says Events.Hit2D by its type's
 func _hear_also(event_name: String) -> void:
-	var physics = CSHARP_CONTACTS.find_key(event_name.trim_prefix("PurrNet.Cheetah.Events+")) if event_name.begins_with("PurrNet.Cheetah.Events+") else null
-	var heard: String = physics if physics != null else event_name
+	var heard := event_name
+	if event_name in [AGENT_SAFE, "PurrNet.Cheetah.Events+VelocityComputed"]:
+		_csharp_safe = true
+		return
+	if event_name.begins_with("PurrNet.Cheetah.Events+"):
+		for names: Dictionary in [CSHARP_CONTACTS, CSHARP_AGENT]:
+			var its = names.find_key(event_name.trim_prefix("PurrNet.Cheetah.Events+"))
+			heard = its if its != null else heard
 	if not _extra_events.has(heard):
 		_extra_events.append(heard)
 
@@ -1252,7 +1359,7 @@ func _sync_view_want() -> void:
 	if schema != null:
 		for t in schema.types:
 			var tname: String = t.get("name", "")
-			if (tname == "Animator.Animated" or tname.begins_with(VIEWS) or tname.begins_with("PurrShown_") or tname.begins_with("PurrShownVerified_") or tname.begins_with("Changed<")) and not wanted_seen.has(tname):
+			if (tname in ["Animator.Animated", "Navigation.Follower"] or AGENT_SIGNALS.has(tname) or tname.begins_with(VIEWS) or tname.begins_with("PurrShown_") or tname.begins_with("PurrShownVerified_") or tname.begins_with("Changed<")) and not wanted_seen.has(tname):
 				wanted_seen[tname] = true
 				wanted.append(tname)
 			else:
@@ -1270,6 +1377,23 @@ func _sync_view_want() -> void:
 	_sync_field_format()
 
 
+var _component_fields := {}   # the class of a .purr component: its script's variables, null for any other class
+
+
+# Whether a .purr component's node is without the field: one GDScript can't have, or whose name is the node's own
+# (`name`), which the match's value isn't
+func _lacks(cls: StringName, field: StringName) -> bool:
+	if not _component_fields.has(cls):
+		var script = _class_scripts.get(String(cls))
+		var fields = null
+		if script is GDScript and PurrSchema.node_component(script.resource_path) != "":
+			fields = {}
+			for p in script.get_script_property_list():
+				fields[StringName(p.name)] = true
+		_component_fields[cls] = fields
+	return _component_fields[cls] != null and not _component_fields[cls].has(field)
+
+
 # The fields of GDScript's the extension writes: all but a variable that holds an object, a list or a dictionary of them
 # (a data class's), which the match's value isn't
 func _sync_own_fields() -> void:
@@ -1281,7 +1405,7 @@ func _sync_own_fields() -> void:
 	var any := false
 	for i in own.size():
 		var script = _class_scripts.get(names[i * 2])
-		if script is GDScript and not _object_props_of(script).has(names[i * 2 + 1]) \
+		if script is GDScript and not _lacks(names[i * 2], names[i * 2 + 1]) and not _object_props_of(script).has(names[i * 2 + 1]) \
 				and not _data.held_by(script).has(names[i * 2 + 1]):
 			own[i] = 1
 			any = true
@@ -1461,7 +1585,7 @@ func _bind_script(s: int, node: Node) -> void:
 			components.append(String(c))
 			components.append(0 if child.has_method(&"_PurrSetField") else child.get_instance_id())
 	# A collision shape's fields are its Shape's too, which _show_shape knows; a plain node's come with the C# nodes' (_register_views)
-	var apart := node.has_method(&"_PurrSetField") or (_of_csharp and _turns and node.get_script() == null) or node is CollisionShape3D or node is CollisionShape2D
+	var apart := node.has_method(&"_PurrSetField") or (_of_csharp and (_turns or _is_ground(node)) and node.get_script() == null) or node is CollisionShape3D or node is CollisionShape2D
 	simulation._bind_script(s, 0 if apart else node.get_instance_id(), components)
 
 
@@ -1470,8 +1594,8 @@ func _bind_script(s: int, node: Node) -> void:
 func _register_views(s: int, node: Node, birth: int, lineage: int) -> void:
 	var script := node.get_script() as Script
 	# A collision shape code can reach has no script, and its `disabled` comes with the C# nodes' fields. So does the
-	# `process_mode` of any node, where the match turns them
-	var has_cs := _is_cs_script(script) or (_of_csharp and script == null and (_turns or node is CollisionShape3D or node is CollisionShape2D or node is CollisionPolygon2D))
+	# `process_mode` of any node, where the match turns them, and what it has of an obstacle and a region
+	var has_cs := _is_cs_script(script) or (_of_csharp and script == null and (_turns or node is CollisionShape3D or node is CollisionShape2D or node is CollisionPolygon2D or _is_ground(node)))
 	var has_gd := script != null and not has_cs
 	var has_views := node.has_method(&"_PurrDispatchViews")
 	var comps = _slot_comp_nodes[s]
@@ -1509,7 +1633,8 @@ func _register_views(s: int, node: Node, birth: int, lineage: int) -> void:
 
 
 # The slot's entity is gone, or its node is: a scene's own node is hidden, and one made for it freed
-func _unbind_slot(s: int) -> void:
+# `outlived` (_outliving): the one kept for each entity in it goes there
+func _unbind_slot(s: int, outlived := {}) -> void:
 	var was = _slot_node[s]   # untyped: a freed node can't be assigned to a Node
 	_slot_node[s] = null
 	if was != null and is_instance_valid(was):
@@ -1581,13 +1706,29 @@ func _unbind_slot(s: int) -> void:
 				gone.alive = false
 			gone.visible = false
 		else:
-			if gone.has_method(&"_PurrSetEntity"):
-				gone.call(&"_PurrSetEntity", 0, 0, false, 0, false)
-			gone.queue_free()
+			if outlived.has(key) and not gone.is_queued_for_deletion():
+				outlived[key] = gone
+				_leaving.erase(s)
+				_leaving_by_entity.erase(key)
+				_reparent_node(gone, _scene_root)
+			else:
+				if gone.has_method(&"_PurrSetEntity"):
+					gone.call(&"_PurrSetEntity", 0, 0, false, 0, false)
+				gone.queue_free()
 	_slot_is_scene_node[s] = 0
 	_slot_has_entity[s] = 0
 	_slot_is_3d[s] = 0
 	_slot_is_2d[s] = 0
+
+
+# The parts whose root goes in this step and which stay, as the match had given them away: they come again in it, each as
+# a node of its own. By entity, for the node each has here
+static func _outliving(came: PackedInt64Array) -> Dictionary:
+	var out := {}
+	for i in range(0, came.size(), 8):
+		if came[i + 5] >= 0 and came[i + 6] < 0:
+			out["%d:%d" % [came[i + 1], came[i + 2]]] = null
+	return out
 
 
 # What this machine's code frees of what the match shows (a view's queue_free, an effect that takes its parent with it)
@@ -1639,6 +1780,37 @@ func _lose_node(s: int) -> void:
 	simulation._let_go(s)
 
 
+# The parts of `made`, a scene just made and in no tree yet, that the match has no more: a node that code freed before
+# this machine joined, or before the scene was made here again. `came`: the parts the match has. One with a part under it
+# that came waits in `late` till that one is under its own parent.
+func _drop_parts(made: Node, scene_id: int, came: Dictionary, late: Array[Node]) -> void:
+	var parts: Array = _scenes[scene_id].parts
+	for part in parts.size():
+		if came.has(part):
+			continue
+		var path: String = parts[part].path
+		var gone := made.get_node_or_null(NodePath(path))
+		if gone == null or gone == made:
+			continue
+		made.set_meta(&"purr_dropped", true)
+		if came.keys().any(func(other: int) -> bool: return str(parts[other].path).begins_with(path + "/")):
+			late.append(gone)
+		else:
+			gone.free()
+
+
+# The level's nodes that no entity came for, which the match freed before this machine joined: hidden, as those are that
+# it sees go. One that comes back is shown as it's bound
+func _hide_unbound() -> void:
+	var bound := {}
+	for at in _slot_source_at:
+		bound[at] = true
+	for at in _nodes.size():
+		var node = _nodes[at]
+		if not bound.has(at) and is_instance_valid(node) and node != _scene_root and (node is Node3D or node is CanvasItem):
+			node.visible = false
+
+
 # A part of a scene code made, freed alone: from another copy of its scene
 func _make_part(root_slot: int, scene_id: int, part: int) -> Node:
 	var parts: Array = _scenes[scene_id].parts
@@ -1661,6 +1833,21 @@ func _make_part(root_slot: int, scene_id: int, part: int) -> Node:
 		return root.get_node_or_null(NodePath(path))
 	var copy := packed.instantiate()
 	var made := _take(copy, root, path, above, up_path, there.keys())
+	copy.free()
+	return made
+
+
+# A part of a scene code made whose root is gone, as this machine first shows it: from another copy of its scene, without the
+# parts under it, which come by themselves
+func _make_alone(scene_id: int, part: int) -> Node:
+	var parts: Array = _scenes[scene_id].parts
+	var packed: PackedScene = _scenes[scene_id].packed
+	if packed == null or _scene_root == null:
+		return null
+	var path: String = parts[part].path
+	var copy := packed.instantiate()
+	var up := path.get_base_dir()
+	var made := _take(copy, _scene_root, path, _scene_root, up if up != "" else ".", parts.map(func(p: Dictionary) -> String: return p.path))
 	copy.free()
 	return made
 
@@ -1793,10 +1980,11 @@ func _apply_step(step: Array) -> void:
 		_lose_found()
 
 	var gone_slots = step[8]
+	var outlived := _outliving(step[9]) if gone_slots != null and step[9] != null else {}
 	if gone_slots != null:
 		for s: int in gone_slots:
 			if s >= 0 and s < _slot_node.size():
-				_unbind_slot(s)
+				_unbind_slot(s, outlived)
 
 	var spawned = step[9]
 	# A scene's own entity, of a level simulated code changes to, comes first: its nodes are the ones the rest are found in
@@ -1809,10 +1997,28 @@ func _apply_step(step: Array) -> void:
 				_show_level(-2 - int(ls[j + 3]), "%d:%d" % [ls[j + 1], ls[j + 2]])
 			j += 8
 		has_scene = true
+	# Those born before the level shown are of an earlier one, maybe of the same scene, whose nodes have the same source ids
+	var level_birth := int(_level_key.get_slice(":", 0)) if _level_key != "" else 0
+	var restored := {}   # where the kept ones made here are in `_nodes`, by birth and source id
+	var late: Array[Node] = []
 	if spawned != null and has_scene:
 		var sc: PackedInt64Array = spawned
 		var i := 0
 		var n := sc.size()
+		var came := {}         # The source ids of the authored nodes in this step, by the birth their copy of a level has
+		var parts_came := {}   # ...and the parts of each scene code made, by its root's slot
+		while i < n:
+			if int(sc[i + 5]) >= 0:
+				var root_slot := int(sc[i + 6])
+				if not parts_came.has(root_slot):
+					parts_came[root_slot] = {}
+				parts_came[root_slot][int(sc[i + 5]) % PART_SCENE] = true
+			elif int(sc[i + 3]) >= 0:
+				if not came.has(sc[i + 1]):
+					came[sc[i + 1]] = {}
+				came[sc[i + 1]][int(sc[i + 3])] = true
+			i += 8
+		i = 0
 		while i < n:
 			var s := int(sc[i])
 			var birth := sc[i + 1]
@@ -1820,6 +2026,11 @@ func _apply_step(step: Array) -> void:
 			var source_node := int(sc[i + 3])
 			var scene_id := int(sc[i + 4])
 			var part_node := int(sc[i + 5])
+			var part_scene := -1
+			if part_node >= 0:
+				@warning_ignore("integer_division")
+				part_scene = part_node / PART_SCENE
+				part_node %= PART_SCENE
 			var part_root_slot := int(sc[i + 6])
 			var owner_player := int(sc[i + 7])
 			i += 8
@@ -1835,6 +2046,7 @@ func _apply_step(step: Array) -> void:
 			var part_parent: Node = null
 			var part_root: Node = null
 			var part_root_scene := -1
+			var alone := false   # a part whose root is gone
 			if part_node >= 0:
 				var root_raw = _slot_node[part_root_slot] if part_root_slot >= 0 and part_root_slot < _slot_node.size() else null
 				part_root = root_raw if root_raw != null and is_instance_valid(root_raw) else null
@@ -1845,19 +2057,32 @@ func _apply_step(step: Array) -> void:
 					var up: int = int(at_d.get("parent", -1))
 					part_parent = part_root if up < 0 or up >= parts.size() else part_root.get_node_or_null(NodePath(parts[up].path))
 					node = part_root.get_node_or_null(NodePath(at_d.path))
-					if node == null and _again.has(s):
+					if node == null and (_again.has(s) or part_root.has_meta(&"purr_dropped")):
 						node = _make_part(part_root_slot, part_root_scene, part_node)
 					cls = at_d["class"]
 					if node != null and not node.has_meta(&"purr_scale"):
 						_keep_scale(node, at_d)
+				elif part_root_slot < 0 and part_scene < _scenes.size() and part_node < _scenes[part_scene].parts.size():
+					var at_d: Dictionary = _scenes[part_scene].parts[part_node]
+					alone = true
+					node = outlived.get(key)
+					if node == null:
+						node = _make_alone(part_scene, part_node)
+					cls = at_d["class"]
+					_keep_scale(node, at_d)
 			elif source_node >= 0:
-				src_at = _index.get(source_node, -1)
+				var kept := birth < level_birth and _again.get(s) == null
+				src_at = restored.get(birth, {}).get(source_node, -1) if kept else _index.get(source_node, -1)
 				if src_at < 0 or not is_instance_valid(_nodes[src_at]):
-					if _again.get(s) == null:   # not one that was freed here, or one the match keeps across scenes
-						_restore_kept(source_node)
-					else:
+					# One that was freed here, or that the level kept from the last match lost since, goes where the level has it
+					if not kept and (_again.get(s) != null or not _again.has(s) and _entry_of(_level_nodes.get("nodes", []), source_node) >= 0):
 						_make_authored(source_node)
-					src_at = _index.get(source_node, -1)
+						src_at = _index.get(source_node, -1)
+					else:   # one the match keeps across scenes
+						if not restored.has(birth):
+							restored[birth] = {}
+						restored[birth].merge(_restore_kept(source_node, came[birth]), true)
+						src_at = restored[birth].get(source_node, -1)
 					if src_at < 0 or not is_instance_valid(_nodes[src_at]):
 						continue
 				node = _nodes[src_at]
@@ -1870,6 +2095,7 @@ func _apply_step(step: Array) -> void:
 					node = existing
 				elif _scenes[scene_id].packed != null and _scene_root != null:
 					node = _scenes[scene_id].packed.instantiate()
+					_drop_parts(node, scene_id, parts_came.get(s, {}), late)
 					_freeze_bodies(node)
 					_scene_root.add_child(node)
 			if node == null:
@@ -1889,14 +2115,14 @@ func _apply_step(step: Array) -> void:
 			_slot_is_scene_node[s] = is_scene_node
 			_slot_source_at[s] = src_at
 			_slot_scene_id[s] = scene_id
-			_slot_part_node[s] = part_node
+			_slot_part_node[s] = part_node if not alone else -1
 			_slot_part_parent[s] = part_parent
 			_slot_part_root[s] = part_root_slot
 			_slot_of[node.get_instance_id()] = s
 			if not _sees_nodes_leave and is_inside_tree():
 				_sees_nodes_leave = true
 				get_tree().node_removed.connect(_node_left)
-			_slot_under[s] = 1 if part_node >= 0 or src_at >= 0 and _under_shown(node) else 0
+			_slot_under[s] = 1 if part_node >= 0 and not alone or src_at >= 0 and _under_shown(node) else 0
 			var is3d := 1 if node is Node3D else 0
 			var is2d := 1 if node is Node2D else 0
 			_slot_is_3d[s] = is3d
@@ -1934,6 +2160,12 @@ func _apply_step(step: Array) -> void:
 							cnode = node.get_node_or_null(NodePath(cpath))
 						if cnode != null:
 							comp_entries.append({"node": cnode, "class": str(comp_d.get("class", ""))})
+			elif alone:
+				var from: String = _scenes[part_scene].parts[part_node].path + "/"
+				for comp_d: Dictionary in _scenes[part_scene].components:
+					var cnode := node.get_node_or_null(NodePath(str(comp_d.path).trim_prefix(from))) if int(comp_d.part_node) == part_node else null
+					if cnode != null:
+						comp_entries.append({"node": cnode, "class": str(comp_d["class"])})
 			elif scene_id >= 0 and scene_id < _scenes.size():
 				for comp_d in _scenes[scene_id].get("components", []):
 					if typeof(comp_d) == TYPE_DICTIONARY and int(comp_d.get("part_node", -1)) < 0:
@@ -1964,13 +2196,17 @@ func _apply_step(step: Array) -> void:
 		_again.clear()
 	if spawned != null or gone_slots != null:
 		_sync_field_format()
-	if previous_level != _level_key:
+	if previous_level != _level_key or not restored.is_empty():
+		_hide_unbound()
 		_discard_spare_copies()
 	_binding = false
 
 	var parent_changes = step[22] if step.size() > 22 else null
 	if parent_changes != null:
 		_apply_parents(parent_changes as PackedInt32Array)
+	for gone in late:
+		if not _slot_node.any(func(node) -> bool: return is_instance_valid(node) and gone.is_ancestor_of(node)):
+			gone.queue_free()
 
 	if step.size() > 26 and step[25] != null:
 		_place_wheels(step[25], step[26])
@@ -2284,6 +2520,8 @@ func _write_changes(changes: Array) -> void:
 		var fname: StringName = changes[i + 2]
 		var val = changes[i + 3]
 		i += 4
+		if _lacks(comp_name, fname):
+			continue
 		if s >= 0 and s < _slot_node.size():
 			var comp_map = _slot_components[s]
 			if comp_map != null and (comp_map as Dictionary).has(comp_name):
@@ -2292,7 +2530,7 @@ func _write_changes(changes: Array) -> void:
 					_write_field(cnode as Node, fname, val)
 			else:
 				var raw = _slot_node[s]
-				if raw != null and is_instance_valid(raw):
+				if raw != null and is_instance_valid(raw) and (comp_name != &"Godot.NavigationObstacle" or raw is NavigationObstacle3D):   # (one that code gave another node)
 					_write_field(raw as Node, fname, val)
 
 
@@ -2459,13 +2697,16 @@ func _move_survivors(old: Node, root: Node) -> void:
 # The match has a scene it didn't (get_tree().change_scene_to_file of simulated code, a reload, or a rollback past
 # one): a fresh copy of that level comes into Godot's tree, the old one goes, and a node of the old one that still stands
 # for an entity (one made in no scene's code) is kept, moved out from under it. The first copy is the scene Godot
-# started in.
+# started in. Another match (one joined, or started again) in the level already shown is shown in that copy: its plain
+# nodes stay as they are, and its own nodes show the new match.
 func _show_level(level: int, key: String) -> void:
-	if key == _level_key or level < 0 or level >= _levels.size():
+	var of_match := int(status.get("match", 0))
+	var another := _level_key == "" or of_match != _level_match
+	if (key == _level_key and not another) or level < 0 or level >= _levels.size():
 		return
-	var first := _level_key == ""
 	_level_key = key
-	if first and level == _level:
+	_level_match = of_match
+	if another and level == _level and is_instance_valid(_scene_root):
 		return
 	var path: String = _levels[level].get("path", "")
 	var packed := load(path) as PackedScene if ResourceLoader.exists(path) else null
@@ -2508,8 +2749,8 @@ func _discard_spare_copies() -> void:
 		var at: int = _index[int(entry.id)]
 		if bound.has(at) or not kept.has(_classes[at]):
 			continue
-		var node: Node = _nodes[at]
-		if node != null and node.get_parent() == _scene_root:
+		var node = _nodes[at]   # untyped: it may be freed already
+		if is_instance_valid(node) and node.get_parent() == _scene_root:
 			node.queue_free()
 
 
@@ -2758,6 +2999,13 @@ const BODY_SIGNALS := {"Box3D.Touched": "body_entered", "Box3D.Parted": "body_ex
 # ...and C#'s names of the physics' events. A Hit is C#'s alone, and shown only where a class hears one
 const CSHARP_CONTACTS := {"Box2D.Touched": "Touched2D", "Box2D.Parted": "Parted2D", "Box2D.Hit": "Hit2D",
 	"Box3D.Touched": "Touched", "Box3D.Parted": "Parted", "Box3D.Hit": "Hit"}
+# What the match tells a node's PurrNavigationAgent3D, in GDScript or C#, as its signals
+const AGENT_SIGNALS := {"Navigation.PathChanged": "path_changed", "Navigation.WaypointReached": "waypoint_reached",
+	"Navigation.TargetReached": "target_reached", "Navigation.PathFinished": "navigation_finished"}
+const CSHARP_AGENT := {"Navigation.PathChanged": "PathChanged", "Navigation.WaypointReached": "WaypointReached",
+	"Navigation.TargetReached": "TargetReached", "Navigation.PathFinished": "NavigationFinished"}
+# ...and the one of its signals that is no event: what hears it in the match runs as a tick does (_hear_safe)
+const AGENT_SAFE := "Navigation.VelocityComputed"
 const WORLD_SIGNALS := {"PlayerJoined": "player_joined", "PlayerLeft": "player_left"}   # Simulated's
 const ENTITY_SIGNALS := {"Spawned": "spawned", "Destroyed": "destroyed", "Shown": "shown", "Hidden": "hidden"}   # the simulated bases'
 
@@ -2877,6 +3125,9 @@ func _raise_step(events: Array) -> void:
 				cs_fields = {"Other": other, "Trigger": fields.get("sensor", false)}
 			else:
 				cs_fields = {"Other": _node_of(fields.get("other", {})), "Point": fields.get("point"), "Normal": fields.get("normal"), "Speed": fields.get("speed")}
+		elif CSHARP_AGENT.has(ename):
+			cs_name = CSHARP_AGENT[ename]
+			cs_fields = {"Position": _convert_val(fields.position)} if fields.has("position") else {}
 		if dispatch:
 			node.call(&"_PurrDispatchEvent", cs_name, cs_fields, predicted, verified)
 		# ...and on its C# SimulatedComponent children, whose entity it is
@@ -2889,9 +3140,8 @@ func _raise_step(events: Array) -> void:
 			var cdot := inner_c.rfind(".")
 			var cfield := inner_c.substr(cdot + 1) if cdot >= 0 else inner_c
 			var cowner := inner_c.substr(0, cdot) if cdot >= 0 else ""
-			var cns := cowner.rfind(".")
-			if cns >= 0:
-				cowner = cowner.substr(cns + 1)
+			if not _class_scripts.has(cowner):   # (a .purr component's name has its namespace, and a C# class's hasn't)
+				cowner = cowner.get_slice(".", cowner.get_slice_count(".") - 1)
 			_dispatch_gd_changed(node, cfield, fields, predicted, verified, cowner)
 			if comps != null:
 				for comp in comps:   # a component's own field, which its own script asked to hear
@@ -2900,6 +3150,16 @@ func _raise_step(events: Array) -> void:
 			continue
 		var sig := ""
 		var args := []
+		if AGENT_SIGNALS.has(ename):   # Its agent sends it, and a static function hears it by its node
+			sig = AGENT_SIGNALS[ename]
+			if fields.has("position"):   # (waypoint_reached's `details`, as Godot has them)
+				args.append({"position": _convert_val(fields.position)})
+			if _system_signals.has("PurrNavigationAgent3D." + sig):
+				_hear_systems("PurrNavigationAgent3D." + sig, node, args, predicted, verified)
+			var agent := _agent_of(node)
+			if agent != null:
+				_emit_on(agent, sig if agent.has_signal(sig) else sig.to_pascal_case(), args, predicted, verified)
+			continue
 		if ENTITY_SIGNALS.has(ename):
 			sig = ENTITY_SIGNALS[ename]
 		elif ename.begins_with(SIGNALS):
@@ -3133,6 +3393,27 @@ func _call_systems(handlers: Array, args: Array, predicted: bool, verified: bool
 			handler[0].callv(args if count == args.size() else args.slice(args.size() - count) if changed else args.slice(0, count))
 
 
+# How each agent's node is to go, told every frame to what hears it here: a plain script, a `@local` function, a static one
+func _hear_safe() -> void:
+	var by_node: Dictionary = _system_signals.get("PurrNavigationAgent3D.velocity_computed", {})
+	for agent: Node in get_tree().get_nodes_in_group(&"_purr_agents"):
+		var sig := &"velocity_computed" if agent.has_signal(&"velocity_computed") else &"VelocityComputed"
+		var node := agent.get_parent()
+		if not _csharp_safe and not agent.has_connections(sig) and not by_node.has(node):
+			continue
+		var safe = _agents.safe(agent)
+		if safe == null:
+			continue
+		if by_node.has(node):
+			_call_systems(by_node[node], [safe], true, false, false)
+		agent.emit_signal(sig, safe)
+		if _csharp_safe:
+			var comps = _slot_comp_nodes[_slot_of[node.get_instance_id()]]
+			for heard: Variant in [node] + (comps if comps != null else []):
+				if is_instance_valid(heard) and heard.has_method(&"_PurrDispatchEvent"):
+					heard.call(&"_PurrDispatchEvent", "VelocityComputed", {"SafeVelocity": safe}, true, false)
+
+
 func _emit_heard(on: Object, sig: String, args: Array, predicted: bool, verified: bool) -> void:
 	if _system_signals.has(sig):
 		_hear_systems(sig, on if on is Node and not on is SimulatedEvents else null, args, predicted, verified)
@@ -3162,6 +3443,18 @@ func _node_of(e) -> Node:
 	return _node_of_ids(int(e.birth), int(e.lineage))
 
 
+# The SimulatedComponent of the class `cls` that a value of the match names, whose entity is that of the node it's under
+func _component_of(e: Variant, cls: StringName) -> Node:
+	var node := _node_of(e)
+	var s: int = _slot_of.get(node.get_instance_id(), -1) if node != null else -1
+	if s >= 0 and _slot_components[s] != null and is_instance_valid(_slot_components[s].get(cls)):
+		return _slot_components[s][cls]
+	for child in node.get_children() if node != null else []:   # (one that left the match has no slot)
+		if child is SimulatedComponent and String(cls) in _chain_of(child, ""):
+			return child
+	return null
+
+
 var _chains := {}   # a script: the class names of it and its ancestors
 
 
@@ -3174,8 +3467,7 @@ func _chain_of(node: Node, cls: String) -> Array:
 		var names := []
 		var s := script
 		while s:
-			var name := s.get_global_name()
-			var cname := name if name != "" else s.resource_path.get_file().get_basename().to_pascal_case()
+			var cname := PurrSchema.class_of(s)
 			if cname != "" and not (cname in names):
 				names.append(cname)
 			if cname != "":
@@ -3210,7 +3502,24 @@ func _show_shape(node: Node, fname: StringName, v) -> void:
 		node.shape.set(fname, v)
 
 
+# What the match has of an obstacle (Godot.NavigationObstacle) or a region that code switches (Godot.NavigationRegion), on the
+# node's own members. C#'s come here too (PurrGodotBridge.Ground)
+func _show_ground(node: Node, fname: StringName, v) -> void:
+	var its: Dictionary = _convert_val(v) if fname == &"shape" else {fname: v} if fname in [&"enabled", &"navigation_layers", &"process_mode"] else {}
+	for name in its:
+		var value = PackedVector3Array(its[name]) if name == "vertices" else its[name] & 0xFFFFFFFF if its[name] is int else its[name]
+		if node.get(name) != value:
+			node.set(name, value)
+
+
+static func _is_ground(node: Object) -> bool:
+	return node is NavigationObstacle3D or node is NavigationRegion3D
+
+
 func _write_field(node: Object, fname: StringName, v) -> void:
+	if _is_ground(node):
+		_show_ground(node, fname, v)
+		return
 	if (node is CollisionShape3D or node is CollisionShape2D) and node.get_script() == null:
 		_show_shape(node, fname, v)
 		return
@@ -3320,8 +3629,7 @@ func set_input(input: SimulatedInput) -> bool:
 				tracked[p.name] = true
 			if p.usage & PROPERTY_USAGE_SCRIPT_VARIABLE and not p.name.begins_with("_"):
 				named.append(p.name)
-		var said := script.get_global_name()
-		_input_names[script] = [said if said != "" else script.resource_path.get_file().get_basename().to_pascal_case(), named, tracked]
+		_input_names[script] = [PurrSchema.class_of(script), named, tracked]
 	var fields := {}
 	for name in _input_names[script][1]:
 		var v = input.get(name)
@@ -3406,9 +3714,7 @@ func command(node: Node, method: StringName, values: Array = []) -> bool:
 	var cls: String = script.get_global_name() if script else ""
 	var cmd_name := ""
 	while script and cmd_name == "":
-		var cname := script.get_global_name()
-		if cname == "":
-			cname = script.resource_path.get_file().get_basename().to_pascal_case()
+		var cname := PurrSchema.class_of(script)
 		var candidate := "%s_%s" % [cname, method]
 		var type := schema.type_named(candidate)
 		if type >= 0 and schema.type_at(type).get("kind", "") == "command":
@@ -3607,6 +3913,73 @@ func _process(delta: float) -> void:
 			host_gone.emit(room)
 	if simulation == null or not simulation.is_running():
 		return
+	if separate_thread and simulation.has_method("frame_begin"):
+		_process_beside(delta)
+		return
+	if _stepping:   # Turned off with one on its way
+		simulation.frame_ready(true)
+		_stepping = false
+		_frame_after(_step_shown, _step_poll_us)
+		return
+	var sampled := _frame_before(delta)
+	simulation.frame(sampled[0], sampled[1].x, sampled[1].y)
+	_frame_after(delta, sampled[2])
+
+
+# separate_thread: this frame shows the step that ended, and _begin_step starts the next once every other node had its
+# _process. One that isn't ready leaves what is shown as it is, until the match is STEP_BEHIND_MOST behind: that is waited for
+const STEP_BEHIND_MOST := 0.1
+var _stepping := false
+var _step_owed := 0.0    # Seconds since the last step was started
+var _step_shown := 0.0   # ...and since one was last shown
+var _step_poll_us := -1
+var _step_last: Node
+
+
+func _process_beside(delta: float) -> void:
+	if _step_last == null:
+		_step_last = _StepLast.new()
+		_step_last.runner = self
+		add_child(_step_last, false, Node.INTERNAL_MODE_BACK)
+	_step_owed += delta
+	_step_shown += delta
+	if not _stepping:
+		return
+	if not simulation.frame_ready(_step_owed > STEP_BEHIND_MOST):
+		return
+	_stepping = false
+	var shown := _step_shown
+	_step_shown = 0.0
+	_frame_after(shown, _step_poll_us)
+	if simulation != null and simulation.is_running():
+		var _now := status   # Read once here, so asking for it later doesn't wait for the step
+
+
+func _begin_step() -> void:
+	if not separate_thread or _stepping or simulation == null or not simulation.is_running():
+		return
+	var sampled := _frame_before(_step_owed)
+	_step_owed = 0.0
+	_step_poll_us = sampled[2]
+	_stepping = simulation.frame_begin(sampled[0], sampled[1].x, sampled[1].y)
+	if not _stepping:   # No thread to be had
+		simulation.frame(sampled[0], sampled[1].x, sampled[1].y)
+		_step_shown = 0.0
+		_frame_after(sampled[0], sampled[2])
+
+
+class _StepLast extends Node:
+	var runner: Node
+
+	func _init() -> void:
+		process_priority = 0x7FFFFFFF
+
+	func _process(_delta: float) -> void:
+		runner._begin_step()
+
+
+# What a frame is given: [seconds, the screen's size, when a guest's network was read (-1 for none)]
+func _frame_before(delta: float) -> Array:
 	# On Web, WASM compiles asynchronously after open(); parse the schema once Purr.exports() becomes ready
 	if schema == null:
 		var late_schema: String = simulation.schema()
@@ -3645,7 +4018,11 @@ func _process(delta: float) -> void:
 	# capped in the next one. Date guest inputs at the actual network poll.
 	var poll_us := Time.get_ticks_usec() if _guest_frame_us >= 0 else -1
 	var seconds := (poll_us - _guest_frame_us) * 0.000001 if poll_us >= 0 else delta
-	simulation.frame(seconds, size.x, size.y)
+	return [seconds, size, poll_us]
+
+
+# What a frame left is taken and shown
+func _frame_after(delta: float, poll_us: int) -> void:
 	if _network:
 		_network.after_frame(simulation)
 	_authentication.frame()
@@ -3654,6 +4031,7 @@ func _process(delta: float) -> void:
 		_find_lost()
 	var step: Array = simulation.view_step()
 	_animators.next_frame()
+	_agents.next_frame()
 	if step.is_empty() or not bool(step[0]):
 		_fail(simulation.last_error())
 		simulation.close()
@@ -3683,6 +4061,7 @@ func _process(delta: float) -> void:
 				request(one[0], one[1], one[2])
 	if step[23]:
 		_hear_session()
+	_hear_safe()
 	for slot in _frame_views:
 		for view in _frame_views[slot]:
 			if view[1]:

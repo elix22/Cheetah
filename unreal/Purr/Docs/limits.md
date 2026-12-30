@@ -9,7 +9,7 @@ refused before Play, at its line, with what to write. This page is for what you 
 
 - **Packages are for Windows and Linux, x64.** Mac is written for and hasn't been run: if something fails there,
   [report it](https://github.com/PurrNet/Cheetah/issues). There is nothing for Android, iOS, consoles or the web.
-- **Unreal Engine 5.8**, with Visual Studio's C++ compiler on Windows: the plugin comes as source and Unreal compiles it in
+- **Unreal Engine 5.8 or 5.9**, with Visual Studio's C++ compiler on Windows: the plugin comes as source and Unreal compiles it in
   your project.
 
 ## Online play
@@ -25,8 +25,8 @@ refused before Play, at its line, with what to write. This page is for what you 
 - **Physics isn't your engine's own.** The match steps Box3D, which gives every machine the same result. Weights, friction
   and stacking feel close to your engine's and aren't equal to them: tune by playing. [Physics](physics.md) has the
   differences.
-- **Paths, but no agent.** The match [finds paths](navigation.md), and nothing steers a crowd for you: your code follows the
-  path. The ground is as it was baked, and links between pieces of it aren't walked.
+- **[Agents](navigation.md#an-agent) don't walk links** between pieces of ground. They do go around each other and around
+  [obstacles](navigation.md#doors-and-crates).
 - **The match can slow down and pause, and can't run faster** than real time.
 
 ## In Unreal
@@ -38,6 +38,8 @@ refused before Play, at its line, with what to write. This page is for what you 
   maps works with it.
 - **Purr Character Movement walks, jumps and falls.** It doesn't swim or fly, and `ACharacter` itself isn't simulated: put
   its Mesh and Animation Blueprint on a simulated Actor.
+- **Characters go around each other by Use RVOAvoidance.** Detour Crowd (`UCrowdFollowingComponent`) isn't simulated: tick
+  [Use RVOAvoidance](navigation.md#going-around-each-other) instead.
 - A World Partition level is in the match whole. The match doesn't stream it by distance.
 - One local player a machine: no split screen.
 - Simulated C++ takes no pointers to values, `TOptional`, `TFunction`, or templates of your own.

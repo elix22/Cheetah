@@ -92,6 +92,12 @@ void CheckCurves(class UPurrMatch* Match, class UWorld* World);
 /** Paths over the ground of a level's Nav Mesh Bounds Volumes, held to Unreal's own, and in a graph. */
 void CheckNavigation(class UPurrMatch* Match, class UWorld* World);
 
+/** Characters that go around each other, by their Details, a graph and C++. */
+void CheckAvoidance(class UPurrMatch* Match, class UWorld* World);
+
+/** What cuts the NavMesh as the match goes: Dynamic Obstacles, Nav Modifiers, what's solid, and code's own. */
+void CheckObstacles(class UPurrMatch* Match, class UWorld* World);
+
 /** A Blueprint's Timelines, held to Unreal's own of the same graph, and what its events read of one another. */
 void CheckTimelines(class UPurrMatch* Match, class UWorld* World);
 
@@ -120,5 +126,5 @@ void SaveStreamedLevel();
 /** An Input Action made here as the Content Browser would: actions/Pilot.cpp names one, /Game/Input/IA_Lift. */
 class UInputAction* TestAction(const TCHAR* Name, EInputActionValueType Type);
 
-/** ...and Blueprints' simulated graphs. Only: some of the checks after the first, by name (CheckAlso). */
-void CheckBlueprints(class UGameInstance* Game, class UWorld* World, const FString& Only);
+/** ...and Blueprints' simulated graphs. Only: some of the checks after the first, by name. Share: a part of them all, 2/3 (CheckAlso). */
+void CheckBlueprints(class UGameInstance* Game, class UWorld* World, const FString& Only, const FString& Share);

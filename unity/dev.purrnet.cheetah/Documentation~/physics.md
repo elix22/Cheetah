@@ -257,6 +257,11 @@ public class Lifter : SimulatedIdentity
 }
 ```
 
+The code that makes an object can use its body at once, and keep it in a field: `puck = made.GetComponent<PurrRigidbody>();`
+right after `Instantiate`, then `puck.isKinematic = true;` ([Spawning](spawning.md) has the whole class). It is `null` for a
+prefab with no `PurrRigidbody`. A method that sets the new body's values on the lines right after `Instantiate` keeps its
+threads. One that pushes it, or changes it further down, runs on one thread.
+
 ### Unity's own `Rigidbody` and joints in simulated code
 
 Unity's `Rigidbody` and joints are the bodies and joints of Unity's own physics, which the match doesn't have, and
@@ -547,11 +552,10 @@ public class Sticky : SimulatedIdentity
 }
 ```
 
-The joint is made at the end of the tick, as a spawned object is, so the tick never sees it half made: from the next
-tick `GetComponent<PurrFixedJoint>()` finds it. A line further down that sets it in the same tick is refused, with
-where to move it. `Destroy(joint)` takes it away at the end of the tick. A joint kept in a field (`PurrHingeJoint
-door;`, private or `[NonSerialized]`) is the match's like any field: a snapshot, a rollback and a player who joins have
-it.
+The code that adds a joint can use it at once: any later line can read it, set it, or find it with
+`GetComponent<PurrFixedJoint>()`. The rest of the match has it from the end of the tick, when it starts to hold.
+`Destroy(joint)` takes it away at the end of the tick. A joint kept in a field (`PurrHingeJoint door;`, private or
+`[NonSerialized]`) is the match's like any field: a snapshot, a rollback and a player who joins have it.
 
 | Member | In the simulation |
 |---|---|
@@ -1112,7 +1116,8 @@ public class Shooter : SimulatedIdentity
 }
 ```
 
-`[assembly: Settings(maxRewind = 0.5f)]` keeps half a second. Tick **Rewind** on each `PurrRigidbody` or
+`[assembly: Settings(maxRewind = 0.5f)]`, or **Max rewind** in **Project Settings > PurrNet Cheetah > Match**, keeps half a
+second. Tick **Rewind** on each `PurrRigidbody` or
 `PurrCharacterController` that can be shot (or set `rb.rewind = true` in simulated code). `PurrPhysics.Rewind(out var
 world)` takes the owning player's view time; `PurrPhysics.Rewind(time, out var world)` one your input carries (a
 `ViewTime` parameter of the method). The rewound `world` asks `Raycast`, `RaycastAll`, `Linecast`, `SphereCast`,

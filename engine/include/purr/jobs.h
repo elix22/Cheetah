@@ -72,7 +72,8 @@ typedef struct purr_jobs {
     // work has returned. One at a time: the next `lead` comes after `led`.
     // The work makes rounds as any caller does (`run`, as thread 0), while the
     // thread that handed it over goes on with something else: a match's tick
-    // beside a frame's views (purr/session.h, purr_session_desc.alongside).
+    // beside a frame's views (purr/session.h, purr_session_desc.alongside), or
+    // the ticks a player who joins late missed (session_consensus.h).
     // A pool with it takes one caller's round at a time, whichever thread
     // asks: a round asked for while another is open runs on its caller's
     // thread alone, which every work allows.
@@ -134,6 +135,46 @@ extern PURR_THREAD_LOCAL purr_queue *purr_task_queue; // The running task's own,
 static inline purr_queue *purr_recording(purr_queue *world)
 {
     return purr_task_queue ? purr_task_queue : world;
+}
+
+// What the code running on this thread has spawned. An entity gets its row at the tick's end, so until then a look at one
+// its own code made goes to the Spawn, in the queue: a run of code that can ask for one (purrc's made.h) says here
+// where the queue ended as it started, and only what it queued since is looked through. Items stay where they are in a
+// queue while code runs, so a pointer into one is good for as long as the run.
+//
+// What the run adds to an entity waits there the same way, and a look at it goes to the Add. A run that has queued many
+// changes keeps the last one of each entity's component by hand (purr_made_note), so a loop that adds to thousands
+// doesn't go through all of them for each.
+typedef struct purr_made_run {
+    struct purr_made_run *outer; // The run this one is inside of: a task's start, in the code that starts it
+    const void *world;
+    const purr_queue *queue;
+    purr_queue_place from; // Where the run started
+    purr_queue_place last; // The Spawn found last, which the next look starts from
+    purr_queue_place noted; // How far its changes are noted, once `notes` is there
+    struct purr_made_notes *notes;
+} purr_made_run;
+
+extern PURR_THREAD_LOCAL purr_made_run *purr_made_now;
+
+static inline purr_made_run purr_made_begin(purr_made_run *run, const void *world, const purr_queue *queue)
+{
+    const purr_queue_place from = purr_queue_end(queue);
+    *run = (purr_made_run){purr_made_now, world, queue, from, from, from, NULL};
+    purr_made_now = run;
+    return *run;
+}
+
+// The change of a component of an entity that a run noted last, or NULL
+void purr_made_note(purr_made_run *run, purr_entity e, uint32_t component, void *change);
+void *purr_made_noted(const purr_made_run *run, purr_entity e, uint32_t component);
+void purr_made_forget(purr_made_run *run);
+
+// However the run's code is left
+static inline void purr_made_end(purr_made_run *run)
+{
+    purr_made_now = run->outer;
+    if (run->notes) purr_made_forget(run);
 }
 
 // A system whose rows are independent of each other but queue changes (a Send, a Spawn, a Destroy; purrc's
@@ -522,15 +563,20 @@ void purr_loops_leave(const purr_jobs *previous);
 
 // For C that keeps state of its own which both a tick's code and local code use (views and local handlers), as a
 // physics library's world is asked by both. Where a host runs ticks beside its frames
-// (purr_session_desc.alongside), a tick can be running on other threads when local code calls in.
+// (purr_session_desc.alongside), or a player who joins a match with no host runs the ticks they missed, a tick can
+// be running on other threads when local code calls in.
 // purr_ticks_settle, called first, returns once that tick has run: at once on a thread no tick was handed over
 // from (the tick's own threads among them), and with none running. No tick starts beside the thread it returns
 // on until that thread's frame is over, so what follows it there has the state to itself and the tick's threads,
 // which are done.
 void purr_ticks_settle(void);
-// For what hands a tick over (a session): *done becomes nonzero, atomically, once the tick has run, and stays
-// where it is until this is called again; NULL once the tick has ended, on the thread that handed it over.
-void purr_tick_beside(const uint32_t *done);
+// For what hands ticks to `jobs`' leading thread (a session), on the thread it does so from: *done becomes nonzero,
+// atomically, as the last the work does. For more than one tick, `stop` isn't NULL: *stop becomes nonzero, atomically,
+// where somebody needs the state, and the work returns after the tick it's in. All three stay where they are until
+// purr_tick_ended, called on that thread with the same `jobs` and `done`, which returns once the work has.
+// They're the game's own copy of the engine's: a session calls them through it (purr/engine.h).
+void purr_tick_beside(const purr_jobs *jobs, const uint32_t *done, uint32_t *stop);
+void purr_tick_ended(const purr_jobs *jobs, const uint32_t *done);
 
 // Jobs, for C that shares its own work out: a library with a task interface
 // of its own (a physics solver's start and finish), which a loop that returns

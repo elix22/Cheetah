@@ -21,6 +21,8 @@ namespace PurrNet.Cheetah.CSharp
             // Whether a method is declared in a file with simulated code
             public bool InSimulatedFile(ISymbol symbol) => symbol.DeclaringSyntaxReferences.Any(at => SimulatedFiles.Contains(at.SyntaxTree));
 
+            public bool IsSimulatedFile(SyntaxTree tree) => SimulatedFiles.Contains(tree);
+
             public IEnumerable<SyntaxTree> InSimulation() => SimulatedFiles.Where(tree => !IsShownTree(tree));
 
             HashSet<SyntaxTree> SimulatedFiles => simulatedFiles ??= GameCode.SimulatedTrees(Compilation, Cancel) ?? new HashSet<SyntaxTree>();
@@ -88,7 +90,7 @@ namespace PurrNet.Cheetah.CSharp
 
             // Whether what a name means may be `member`: it, one it overrides, one of an interface it may be the
             // implementation of (a class under its own may say so), or something the compiler can't tell
-            static bool CanBe(ISymbol symbol, ISymbol member)
+            internal static bool CanBe(ISymbol symbol, ISymbol member)
             {
                 if (symbol == null)
                     return true;

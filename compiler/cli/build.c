@@ -10,11 +10,13 @@
 
 #include "android.h"
 #include "assets.h"
+#include "asset_files.h"
 #include "asset_sizes.h"
 #include "build_report.h"
 #include "built_of.h"
 #include "common.h"
 #include "compile.h"
+#include "declared.h"
 #include "fetch.h"
 #include "json.h"
 #include "folders.h"
@@ -402,6 +404,14 @@ static const char *const library_extensions[] = {".a", ".lib", ".so", ".dll", ".
 // again when one changes.
 static const char *const c_side_extensions[] = {".c",   ".cpp", ".cc", ".cxx", ".h",  ".hpp", ".hh",
                                                 ".hxx", ".inl", ".inc", ".a", ".lib", ".so", ".dll", ".dylib", NULL};
+
+static bool is_library(const char *path)
+{
+    for (int i = 0; library_extensions[i]; i++) {
+        if (has_extension(path, library_extensions[i])) return true;
+    }
+    return false;
+}
 
 static bool is_cpp(const char *path)
 {
@@ -897,11 +907,23 @@ static bool find_target(const char *root, const build_options *opts)
 
 struct compile_pump;
 
+// What a Unity project's prefabs and scenes are read by for the game's .purr components (find_components)
+typedef struct components_found {
+    char *file;   // The components.json, NULL for the project's own (UNITY_COMPONENTS_FILE)
+    char of[17];  // What the components are made of now (declared.h), which the project's will say
+    uint64_t read; // hash_content of that file, 0 where no prefab or scene holds one of them (components_stand)
+    bool unknown; // They're held by a prefab or a scene, and their fields couldn't be told
+} components_found;
+
+typedef struct replay_source replay_source; // What a replay file is built from (replay_source.inc)
+
 typedef struct build {
     const char *root;
     const build_options *opts;
     bool library; // For interactive `purr run`: the game is a library, which a host reloads (see purr/host.h)
     bool replay_library; // Isolated distribution of the player's simulation for private replay
+    replay_source *taken;        // purr replay --source: gets what its generate compiled
+    const replay_source *source; // ...and a build from one has what no file of its folder says
     const char *play_cache; // Paired editor only: local build whose unchanged generated objects can be reused
     int abi;      // For a Unity Android player: which of Android's CPUs is being built (android_abis)
     bool universal; // For both of a Mac's CPUs (ships_universal)
@@ -941,6 +963,7 @@ typedef struct build {
     game_packages packages; // Found again by each build of the game
     const file_list *unity_sources_index; // Source names in Assets for this invocation, excluding nested packages
     file_list sources;      // The .purr files its last generate compiled: what a notified run looks at (game_stamp)
+    components_found components; // With opts->unity_assets: how its prefabs' and scenes' .purr components are read
     char *unity_map;        // With opts->unity_assets: the map of its UnityEngine.Source numbers, from its last generate (unity_assets.h)
     char *unity_objects;    // ...and what the simulation takes of each object, for the editor's hint (UNITY_OBJECTS_FILE)
     char *unity_meshes;     // ...and the meshes its MeshColliders name, for the editor to export (UNITY_MESHES_WANTED)
@@ -1840,7 +1863,19 @@ static uint64_t hash_file(const uint64_t h, const char *path)
     return (hash_text(h, path) ^ sys_file_stamp(path)) * 0x100000001B3ull;
 }
 
+// What a file has in it, whatever its path and its time. One that's gone is another than one with nothing in it.
+static uint64_t hash_content(const char *path)
+{
+    size_t size = 0;
+    char *text = sys_read_file(path, &size);
+    uint64_t h = text ? 0xCBF29CE484222325ull : 1;
+    for (size_t i = 0; text && i < size; i++) h = (h ^ (uint8_t)text[i]) * 0x100000001B3ull;
+    free(text);
+    return h;
+}
+
 #include "c_includes.inc"
+#include "replay_source.inc"
 
 static uint64_t header_stamp(const char *folder)
 {
@@ -3279,6 +3314,10 @@ static void free_asset_paths(game_info *info)
     free(info->asset_paths);
     info->asset_paths = NULL;
     info->asset_count = 0;
+    for (int i = 0; i < info->read_count; i++) free(info->read_files[i]);
+    free(info->read_files);
+    info->read_files = NULL;
+    info->read_count = 0;
 }
 
 // Where the game's pack of assets lands with its generated C: game.pack in
@@ -3858,12 +3897,150 @@ static built_of *built_of_begin(const build *b, const char *dir)
     return of;
 }
 
+// What the game's packages say of their components in Unity (each one's unity.json). To free.
+static unity_package *packages_for_unity(const build *b)
+{
+    unity_package *packages = calloc((size_t)b->packages.count + 1, sizeof *packages);
+    if (!packages) abort();
+    for (int i = 0; i < b->packages.count; i++) packages[i] = (unity_package){b->packages.items[i].folder, b->packages.items[i].name};
+    return packages;
+}
+
+// The declarations of the game in `folder` alone, built into `dir` by another purr, which says nothing: `what` is
+// --declarations or --components, `as` --release or --distribution, NULL for neither.
+static void build_declarations(const build_options *opts, const char *folder, const char *dir, const char *what, const char *as)
+{
+    char *bin = sys_exe_dir();
+    char *purr = path_join(bin, "purr" EXE_SUFFIX); // Itself: the compiler is clang where purr hasn't it built in
+    free(bin);
+    const int fixed = 13;
+    const char **argv = calloc((size_t)(fixed + 2 * opts->define_count + 1), sizeof *argv);
+    if (!argv) abort();
+    int n = 0;
+    argv[n++] = purr;
+    argv[n++] = "unity";
+    argv[n++] = folder;
+    argv[n++] = "-o";
+    argv[n++] = dir;
+    argv[n++] = what;
+    argv[n++] = "--assets";
+    argv[n++] = opts->unity_assets;
+    if (opts->project_packages) {
+        argv[n++] = "--project-packages";
+        argv[n++] = opts->project_packages;
+    }
+    if (as) argv[n++] = as;
+    if (opts->dev) argv[n++] = "--dev"; // The same game, whose bake it takes (keep_unity_reads)
+    if (opts->optimization) argv[n++] = opts->optimization;
+    for (int i = 0; i < opts->define_count; i++) {
+        if (strcmp(opts->defines[i], "DEBUG") == 0) continue; // Every build's but --release's, said again there
+        argv[n++] = "--define";
+        argv[n++] = opts->defines[i];
+    }
+    argv[n] = NULL;
+    sys_run(argv, NULL, true);
+    free(argv);
+    free(purr);
+}
+
+// A prefab or a scene holds the game's .purr components as scripts of dev.purrnet.cheetah.generated, by their GUIDs, and
+// the bake knows those scripts and their fields by UNITY_COMPONENTS_FILE. It's this build that writes that, after it has
+// read them: in a new clone, or one that another commit's .purr files came to, the bake would take each such script for
+// one of Unity's own, and the object would be in the match without the component. So the project's components.json is
+// read by only where it says it's of the components as they are now, by the .purr files' own words.
+// Where it isn't, and a prefab or a scene does hold one, the game's declarations are built first, for theirs alone
+// (purr unity --components), into `work`, which stays for the builds after: a player's build never writes the project's.
+static void find_components(const build_options *o, const char *folder, const game_packages *packages, const file_list *index,
+                            const char *work, components_found *out)
+{
+    free(out->file);
+    *out = (components_found){0};
+    if (!o->unity_assets) return;
+    file_list paths, csharp = {0};
+    int purr = 0;
+    compile_input *inputs = game_inputs(folder, packages, &paths, &purr, true, index);
+    char *assets = path_absolute(o->unity_assets);
+    char *project = path_dir(assets);
+    char *lowered = path_join(project, UNITY_CSHARP_FOLDER);
+    folder_find(lowered, ".purr", add_file, &csharp);
+    inputs = realloc(inputs, sizeof *inputs * (size_t)(purr + csharp.count + 1));
+    if (!inputs) abort();
+    for (int i = 0; i < csharp.count; i++) inputs[purr + i] = (compile_input){.path = csharp.items[i]};
+    const codegen_options opts = {.defines = o->defines, .define_count = o->define_count, .dev = o->dev};
+    declared_components now;
+    declared_read(inputs, purr + csharp.count, purr, &opts, false, &now);
+    snprintf(out->of, sizeof out->of, "%s", now.of);
+    char *packaged = path_join(project, UNITY_COMPONENTS_FILE), *found = path_join(work, "components.json");
+    unity_components there = unity_code_read_components(packaged);
+    bool held = true;
+    if (o->components) {
+        out->file = copy_text(""); // They are what this build is for
+    } else if (strcmp(there.of, out->of) != 0) {
+        unity_components kept = unity_code_read_components(found);
+        bool have = strcmp(kept.of, out->of) == 0;
+        if (!have && !o->declarations) { // (Those of a build that failed: it has looked already)
+            // Any of the game's, or of what the project has of it, where a prefab may hold one that's gone
+            declared_read(inputs, purr + csharp.count, purr, &opts, true, &now);
+            const int count = now.count + there.count + 1;
+            char (*scripts)[33] = calloc((size_t)count, sizeof *scripts);
+            if (!scripts) abort();
+            for (int i = 0; i < now.count; i++) unity_code_guid(now.names[i], scripts[i]);
+            if (there.count) memcpy(scripts[now.count], there.guids, sizeof *scripts * (size_t)there.count);
+            unity_code_guid("Owner", scripts[count - 1]); // Purr's own
+            held = unity_assets_hold(o->unity_assets, (const char (*)[33])scripts, count);
+            if (held) {
+                build_step("reading the game's components");
+                bool debug = false;
+                for (int i = 0; i < o->define_count; i++) debug = debug || strcmp(o->defines[i], "DEBUG") == 0 || strncmp(o->defines[i], "DEBUG=", 6) == 0;
+                build_declarations(o, folder, work, "--components", debug ? NULL : "--release");
+                free(kept.guids);
+                kept = unity_code_read_components(found);
+                have = strcmp(kept.of, out->of) == 0;
+                out->unknown = !have;
+            }
+            free(scripts);
+        }
+        if (have) {
+            out->file = found;
+            found = NULL;
+        }
+        free(kept.guids);
+    }
+    if (held) out->read = hash_content(out->file ? out->file : packaged);
+    arena_reset();
+    free(there.guids);
+    free(found);
+    free(packaged);
+    free(lowered);
+    free(project);
+    free(assets);
+    free(inputs);
+    free_files(&csharp);
+    free_files(&paths);
+}
+
+// Whether the project's components.json, as the build that's ending left it, is the one its prefabs and scenes were read
+// by, so that the next build would read them the same. It is, unless another purr of the same version wrote the one before.
+static bool components_stand(const build *b)
+{
+    if (!b->components.read || b->opts->release) return true; // (A player's build doesn't write the project's)
+    char *assets = path_absolute(b->opts->unity_assets);
+    char *project = path_dir(assets);
+    char *packaged = path_join(project, UNITY_COMPONENTS_FILE);
+    const bool same = hash_content(packaged) == b->components.read;
+    free(packaged);
+    free(project);
+    free(assets);
+    return same;
+}
+
 static bool generate_sources(build *b, const char *gen, const char *key, const bool layout)
 {
     file_list paths;
     int count = 0;
-    compile_input *inputs = game_inputs(b->folder, &b->packages, &paths, &count, false, b->unity_sources_index);
+    compile_input *inputs = game_inputs(b->folder, &b->packages, &paths, &count, b->source != NULL, b->unity_sources_index);
     if (!inputs) return false;
+    if (b->source) inputs = source_inputs(b->source, inputs, &count);
     // A Unity project's prefabs and scenes, as the prefabs purr makes of them, after the game's own files
     unity_sources unity = {0};
     const bool profile = generation_clock() != 0;
@@ -3871,9 +4048,7 @@ static bool generate_sources(build *b, const char *gen, const char *key, const b
         const double read_start = profile ? build_report_clock_ms() : 0;
         // ...as the game's packages say their components are baked there, with their Purr for a Unity project (each
         // package's unity.json)
-        unity_package *packages = calloc((size_t)b->packages.count + 1, sizeof *packages);
-        if (!packages) abort();
-        for (int i = 0; i < b->packages.count; i++) packages[i] = (unity_package){b->packages.items[i].folder, b->packages.items[i].name};
+        unity_package *packages = packages_for_unity(b);
         // The Inspector's listeners' files: the editor's build writes them, a batch run holds the project to them, a
         // player's build holds the compiled C# to them too (unity_assets.h); the declarations' build leaves them
         const build_options *o = b->opts;
@@ -3881,6 +4056,7 @@ static bool generate_sources(build *b, const char *gen, const char *key, const b
         unity_assets_set_listeners(!o->batch && !o->declarations && !b->play_cache, o->batch, o->batch || player);
         unity_assets_set_dev(o->dev);
         unity_assets_set_meshes(player); // A player's build has every mesh exported (unity_meshes.inc)
+        unity_assets_set_components(b->components.file);
         const bool read = unity_assets_read(b->opts->unity_assets, packages, b->packages.count, &unity);
         free(packages);
         generation_time("unity_assets_read", read_start);
@@ -3917,6 +4093,8 @@ static bool generate_sources(build *b, const char *gen, const char *key, const b
         for (int i = 0; prefabs && i < unity.count; i++) {
             // The game's lowered C# is where its messages say already
             if (strncmp(unity.items[i].path, UNITY_CSHARP_FOLDER, strlen(UNITY_CSHARP_FOLDER)) == 0) continue;
+            // ...and the match's settings, the project's own file
+            if (strcmp(unity.items[i].path, UNITY_MATCH_PATH) == 0) continue;
             if (strcmp(unity.items[i].path, UNITY_SOURCE_PATH) == 0 || strcmp(unity.items[i].path, UNITY_PROJECT_PATH) == 0
                 || strcmp(unity.items[i].path, UNITY_MESHES_PATH) == 0 || strcmp(unity.items[i].path, UNITY_ANIMATORS_PATH) == 0
                 || strcmp(unity.items[i].path, UNITY_NAVMESHES_PATH) == 0
@@ -3960,6 +4138,7 @@ static bool generate_sources(build *b, const char *gen, const char *key, const b
         const char *name = k == b->packages.count ? "game" : b->packages.items[k].name;
         const bool purrs_own = k < b->packages.count && b->packages.items[k].line && b->packages.items[k].line->builtin;
         file_list files = own_files_of(folder, c_side_extensions);
+        if (b->source) source_libraries(b->source, folder, &files);
         if (files.count) qsort(files.items, (size_t)files.count, sizeof(char *), path_order);
         // ...then what it includes from elsewhere, by the name it includes it by: no path of this machine
         const int listed = files.count;
@@ -3970,15 +4149,16 @@ static bool generate_sources(build *b, const char *gen, const char *key, const b
         char *prefix = path_join(folder, "");
         for (int i = 0; i < files.count; i++) {
             size_t size;
-            char *bytes = sys_read_file(files.items[i], &size);
-            if (!bytes) { say_error("can't read %s",
+            uint8_t digest[32];
+            const bool counted = b->source && source_library_digest(b->source, files.items[i], digest);
+            char *bytes = counted ? NULL : sys_read_file(files.items[i], &size);
+            if (!bytes && !counted) { say_error("can't read %s",
                                     files.items[i]); free_files(&files); free_c_outside(&outside); free(prefix); free(package_parts); free(inputs); free_files(&paths); unity_sources_free(&unity); return false; }
             has_external = true;
             if (!purrs_own) symbols_count = true;
             // Source checkout line endings do not change C semantics. Binary
             // libraries remain exact bytes, including every target variant.
-            if (!has_extension(files.items[i], ".a") && !has_extension(files.items[i], ".lib")
-                && !has_extension(files.items[i], ".so") && !has_extension(files.items[i], ".dll") && !has_extension(files.items[i], ".dylib")) {
+            if (!is_library(files.items[i])) {
                 size_t written = 0;
                 for (size_t at = 0; at < size; at++) {
                     if (bytes[at] == '\r' && at + 1u < size && bytes[at + 1u] == '\n') continue;
@@ -3987,8 +4167,7 @@ static bool generate_sources(build *b, const char *gen, const char *key, const b
                 size = written;
             }
             const char *relative = i < listed ? files.items[i] + strlen(prefix) : outside.names.items[i - listed];
-            uint8_t digest[32];
-            purr_sha256_of(bytes, size, digest);
+            if (!counted) purr_sha256_of(bytes, size, digest);
             purr_sha256 *const into[] = {&external, &c_only, &package_hash};
             for (size_t h = 0; h < sizeof into / sizeof into[0]; h++) {
                 purr_sha256_add(into[h], name, strlen(name) + 1u);
@@ -4103,7 +4282,8 @@ static bool generate_sources(build *b, const char *gen, const char *key, const b
                                      .local_uses_to = b->opts->embed ? &local_uses : NULL,
                                      .schedule_to = b->schedule_wanted ? &schedule : NULL,
                                      .schedule_name = game_name(b->folder),
-                                     .info = &next_info, .game_folder = b->folder, .pack = pack,
+                                     .info = &next_info, .list_read = b->taken != NULL, .game_folder = b->folder, .pack = pack,
+                                     .simulation = b->source ? b->source->simulation : NULL,
                                      .asset_size_out = b->opts->asset_sizes ? asset_sizes_add : NULL,
                                      .asset_size_user = b->opts->asset_sizes,
                                      .server = b->opts->server,
@@ -4120,13 +4300,20 @@ static bool generate_sources(build *b, const char *gen, const char *key, const b
     compile_set_progress(purr_progress);
     reading_build = b;
     compile_set_read(b->of ? game_read : NULL);
+    if (b->taken) source_take(b->taken, inputs, count);
     file_list edits = {0};
     const double compile_start = profile ? build_report_clock_ms() : 0;
-    const bool ok = (!b->play_cache || play_inputs(b, inputs, &count, &edits)) && compile_inputs(inputs, count, &codegen, NULL);
+    bool ok = (!b->play_cache || play_inputs(b, inputs, &count, &edits)) && compile_inputs(inputs, count, &codegen, NULL);
     generation_time("compile_inputs", compile_start);
     free_files(&edits);
     compile_set_progress(NULL);
     compile_set_read(NULL);
+    if (ok && b->components.unknown) { // (Where the game doesn't compile, that is why, and said)
+        ok = false;
+        say_error("the prefabs and scenes hold components from the game's .purr files, but purr couldn't read what those "
+                  "components are, so they would be missing from the match. Run `purr unity %s -o %s/components --components "
+                  "--assets %s` to see why, then build again", b->folder, b->cache, b->opts->unity_assets);
+    }
     free(engine_src);
     free(native_sysroot);
     free(native_builtins); // native_link is the arena's
@@ -4298,6 +4485,13 @@ static bool generate(build *b, const char *gen, const bool layout, compiles *ahe
     build_step("resolving packages");
     const bool resolved = find_packages(b->folder, b->opts, &b->packages, b->unity_sources_index);
     const bool packages = resolved && (!b->replay_library || b->opts->web || closed_game(b));
+    if (packages && b->opts->unity_assets) { // Before the pump: another purr may compile the same engine
+        const double start = generation_clock();
+        char *work = path_join(b->cache, "components");
+        find_components(b->opts, b->folder, &b->packages, b->unity_sources_index, work, &b->components);
+        free(work);
+        generation_time("the .purr components", start);
+    }
     compile_pump pump = {0};
     if (packages && ahead && b->jobs >= 2) {
         // Independent engine, embed-host, and (non-server) package C objects need
@@ -5386,31 +5580,32 @@ static const char *embed_library(const build_options *opts)
 // purr_embed_made_by, which the host calls itself as it's loaded (build_embed_host)
 static const char *const embed_exports[] = {
     // <embed_api exports>
-    "purr_embed_abi", "purr_embed_create", "purr_embed_destroy", "purr_embed_frame", "purr_embed_player_camera",
-    "purr_embed_status_of", "purr_embed_view", "purr_embed_view_want", "purr_embed_view_again",
-    "purr_embed_hear_again", "purr_embed_view_more", "purr_embed_inspect", "purr_embed_late_views",
-    "purr_embed_view_pass", "purr_embed_view_passes", "purr_embed_view_verified", "purr_embed_schema",
-    "purr_embed_log_next", "purr_embed_problems", "purr_embed_built_by", "purr_embed_reload_check",
-    "purr_embed_edits_next", "purr_embed_edits_take", "purr_embed_carry", "purr_embed_carried",
-    "purr_embed_input_kept", "purr_embed_input_again", "purr_embed_console", "purr_embed_command",
-    "purr_embed_host_command", "purr_embed_refused", "purr_embed_opening", "purr_embed_opening_take",
-    "purr_embed_local_object", "purr_embed_local_value", "purr_embed_local_field", "purr_embed_read_local_field",
-    "purr_embed_workers_create", "purr_embed_workers_frame", "purr_embed_work", "purr_embed_work_again",
-    "purr_embed_work_result", "purr_embed_work_next", "purr_embed_work_end", "purr_embed_work_priority",
-    "purr_embed_request", "purr_embed_session_next", "purr_embed_player_at", "purr_embed_words",
-    "purr_embed_travel_of", "purr_embed_travel_keep", "purr_embed_pause", "purr_embed_step", "purr_embed_show",
-    "purr_embed_continue", "purr_embed_match_field", "purr_embed_recording", "purr_embed_replay",
-    "purr_embed_replay_end", "purr_embed_checkpoint_save", "purr_embed_checkpoint_go",
-    "purr_embed_checkpoint_save_bytes", "purr_embed_checkpoint_load_bytes", "purr_embed_background",
-    "purr_embed_profile", "purr_embed_profile_window", "purr_embed_profile_clear", "purr_embed_profile_of",
-    "purr_embed_desync_check", "purr_embed_correction_smoothing", "purr_embed_network_supply",
-    "purr_embed_tick_rate", "purr_embed_timeout", "purr_embed_network_says_lost", "purr_embed_consensus_room",
-    "purr_embed_consensus_roster", "purr_embed_consensus_registers", "purr_embed_consensus_unregistered",
-    "purr_embed_consensus_registered", "purr_embed_consensus_refusal", "purr_embed_network_of",
-    "purr_embed_network_address", "purr_embed_network_peer", "purr_embed_network_failed",
-    "purr_embed_network_place", "purr_embed_network_self", "purr_embed_network_in", "purr_embed_network_out",
-    "purr_embed_authenticates", "purr_embed_proof_wanted", "purr_embed_prove", "purr_embed_prove_failed",
-    "purr_embed_check_next", "purr_embed_check_answer",
+    "purr_embed_abi", "purr_embed_create", "purr_embed_destroy", "purr_embed_frame", "purr_embed_frame_begin",
+    "purr_embed_frame_ready", "purr_embed_player_camera", "purr_embed_status_of", "purr_embed_view",
+    "purr_embed_view_want", "purr_embed_view_again", "purr_embed_hear_again", "purr_embed_view_more",
+    "purr_embed_inspect", "purr_embed_late_views", "purr_embed_view_pass", "purr_embed_view_passes",
+    "purr_embed_view_verified", "purr_embed_schema", "purr_embed_log_next", "purr_embed_problems",
+    "purr_embed_built_by", "purr_embed_reload_check", "purr_embed_edits_next", "purr_embed_edits_take",
+    "purr_embed_carry", "purr_embed_carried", "purr_embed_input_kept", "purr_embed_input_again",
+    "purr_embed_console", "purr_embed_command", "purr_embed_host_command", "purr_embed_refused",
+    "purr_embed_opening", "purr_embed_opening_take", "purr_embed_local_object", "purr_embed_local_value",
+    "purr_embed_local_field", "purr_embed_read_local_field", "purr_embed_workers_create",
+    "purr_embed_workers_frame", "purr_embed_work", "purr_embed_work_again", "purr_embed_work_result",
+    "purr_embed_work_next", "purr_embed_work_end", "purr_embed_work_priority", "purr_embed_request",
+    "purr_embed_session_next", "purr_embed_player_at", "purr_embed_words", "purr_embed_travel_of",
+    "purr_embed_travel_keep", "purr_embed_pause", "purr_embed_step", "purr_embed_show", "purr_embed_continue",
+    "purr_embed_match_field", "purr_embed_recording", "purr_embed_replay", "purr_embed_replay_end",
+    "purr_embed_checkpoint_save", "purr_embed_checkpoint_go", "purr_embed_checkpoint_save_bytes",
+    "purr_embed_checkpoint_load_bytes", "purr_embed_background", "purr_embed_profile", "purr_embed_profile_window",
+    "purr_embed_profile_clear", "purr_embed_profile_of", "purr_embed_desync_check",
+    "purr_embed_correction_smoothing", "purr_embed_network_supply", "purr_embed_tick_rate", "purr_embed_timeout",
+    "purr_embed_late_join", "purr_embed_network_says_lost", "purr_embed_network_reliable",
+    "purr_embed_network_takes_codes", "purr_embed_consensus_room", "purr_embed_consensus_roster",
+    "purr_embed_consensus_registers", "purr_embed_consensus_unregistered", "purr_embed_consensus_registered",
+    "purr_embed_consensus_refusal", "purr_embed_network_of", "purr_embed_network_address",
+    "purr_embed_network_peer", "purr_embed_network_failed", "purr_embed_network_place", "purr_embed_network_self",
+    "purr_embed_network_in", "purr_embed_network_out", "purr_embed_authenticates", "purr_embed_proof_wanted",
+    "purr_embed_prove", "purr_embed_prove_failed", "purr_embed_check_next", "purr_embed_check_answer",
     // </embed_api>
     NULL};
 
@@ -5808,8 +6003,8 @@ static void find_player_schema(run *r)
 }
 
 // Two folders of the game's C#, the editor's game's and a player's, into the package's: a file that's the same in
-// both as it is, and one that differs as both, each inside the #if Unity compiles it by. What isn't C# (the
-// scripts' metas, components.json, which the editor's game's assets are read by) is the editor's.
+// both as it is, and one that differs as both, each inside the #if Unity compiles it by. What isn't C# (the scripts'
+// metas) is the editor's.
 typedef struct code_merge {
     const char *editor, *player, *into, *under; // The three folders, and the folder inside them being gone through
     bool from_player;                           // Going through the player's, for what the editor's hasn't
@@ -5910,10 +6105,11 @@ static bool merge_code(const char *editor, const char *player, const char *into)
     return !m.failed;
 }
 
-// The project's Packages/dev.purrnet.cheetah.generated, an embedded package of the assembly PurrNet.Cheetah.Game: the schema, and the game's
-// C# made of it (unity_code.h: its components as PurrComponents, its other types, and components.json), each file
-// written only where it changed, so Unity compiles only then. Made from the project of opts->unity_assets, as each
-// build's schema changes; meant for source control, so a clone compiles before purr has built anything. False after
+// The project's Packages/dev.purrnet.cheetah.generated, an embedded package of the assembly PurrNet.Cheetah.Game: the
+// game's C# made of its schema (unity_code.h: its components as PurrComponents, and its other types), each file written
+// only where it changed, so Unity compiles only then. Made from the project of opts->unity_assets, as each build's
+// schema changes; meant for source control, so a clone compiles before purr has built anything. What purr itself keeps
+// of it is beside the build, on each machine (UNITY_RECORDS_FOLDER). False after
 // saying what's wrong.
 // Writes `text` to `path` atomically (via .tmp + rename) unless `path` already holds those exact bytes.
 static bool write_atomic_if_changed(const char *path, const char *text, const size_t size)
@@ -5952,6 +6148,15 @@ static uint64_t generated_package_stamp(const char *dir)
     for (int i = 0; i < files.count; i++) h = hash_file(h, files.items[i]);
     free_files(&files);
     free(folder);
+    char *packages = path_dir(dir), *project = path_dir(packages); // ...and what's kept of it
+    static const char *const records[] = {UNITY_SCHEMA_FILE, UNITY_COMPONENTS_FILE};
+    for (size_t i = 0; i < sizeof records / sizeof records[0]; i++) {
+        char *path = path_join(project, records[i]);
+        h = hash_file(h, path);
+        free(path);
+    }
+    free(packages);
+    free(project);
     return h;
 }
 
@@ -6001,9 +6206,28 @@ static void ask_to_write(void)
     sys_remove(path);
 }
 
+// What purr wrote into the package before, and doesn't now: the stub that named the schema's hash for the source
+// generator, and what it keeps of the C# there, which is in UNITY_RECORDS_FOLDER. Each with the .meta Unity made of it.
+static void remove_old_files(const char *dir)
+{
+    static const char *const names[] = {"PurrGameSchema.cs", "PurrGameSchema.cs.meta", "schema.json", "schema.json.meta",
+                                        "components.json", "components.json.meta"};
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        char *path = path_join(dir, names[i]);
+        sys_remove(path);
+        free(path);
+    }
+}
+
 static bool write_unity_package(const run *r, const char *schema, const uint32_t size)
 {
     if (!r->b.opts->unity_assets) return true;
+    if (r->b.opts->components) { // For the build that asked (find_components), and not the project's
+        unity_package *packages = packages_for_unity(&r->b);
+        const bool written = unity_code_components(r->dir, schema, r->b.outline, packages, r->b.packages.count, r->b.components.of);
+        free(packages);
+        return written;
+    }
     // A player's build (--release) leaves the project's C# as the editor's build wrote it, for both games: what
     // Unity compiles into the player is what it had as the build began, which the package checks against game-hash
     if (r->b.opts->release) return true;
@@ -6012,10 +6236,9 @@ static bool write_unity_package(const run *r, const char *schema, const uint32_t
     char *dir = path_join(project, "Packages/dev.purrnet.cheetah.generated");
     bool ok = sys_mkdirs(dir);
     // The schema the C# there was written from, for the record of what became of its names
-    char *was_path = path_join(dir, "schema.json");
+    char *was_path = path_join(project, UNITY_SCHEMA_FILE);
     size_t was_size = 0;
     char *was = sys_read_file(was_path, &was_size);
-    free(was_path);
     // (The Package Manager lists packages under their author's name: the package itself under PurrNet's, "PurrNet
     // Team", and this one, which nobody wrote, under "Generated" and not among the project's packages with no author)
     static const char package[] = "{\n  \"name\": \"dev.purrnet.cheetah.generated\",\n  \"displayName\": \"PurrNet Cheetah game types\",\n  \"version\": \"0.0.0\",\n"
@@ -6025,10 +6248,9 @@ static bool write_unity_package(const run *r, const char *schema, const uint32_t
     static const char asmdef[] = "{\n    \"name\": \"PurrNet.Cheetah.Game\",\n    \"rootNamespace\": \"PurrNet.Cheetah.Game\",\n"
                                  "    \"references\": [\n        \"PurrNet.Cheetah.Runtime\",\n        \"PurrNet.Cheetah.Runtime.CSharp\",\n        \"PurrNet.Cheetah.Api\",\n        \"Unity.Mathematics\",\n        \"PurrNet.Runtime\"\n    ],\n    \"allowUnsafeCode\": true,\n"
                                  "    \"autoReferenced\": true\n}\n";
-    // The package's schema.json is the schema without the game's own hash (its first member after "abi", as
-    // purr_schema_json writes it): the record of what the C# was written from, which is the game's types, whose hash
-    // stays ("typesHash"). With the game's it would be another file, Unity's to import before Play and source
-    // control's to merge, each time an object of a scene got another set of components
+    // That schema is kept without the game's own hash (its first member after "abi", as purr_schema_json writes it): it's
+    // the record of what the C# was written from, which is the game's types, whose hash stays ("typesHash"). With the
+    // game's, the C# would be written again each time an object of a scene got another set of components
     char *typed = malloc((size_t)size + 1u);
     if (!typed) abort();
     memcpy(typed, schema, size);
@@ -6053,6 +6275,7 @@ static bool write_unity_package(const run *r, const char *schema, const uint32_t
     pkg_key = hash_text(pkg_key, r->player_schema ? r->player_schema : "");
     pkg_key = hash_text(pkg_key, r->player_outline ? r->player_outline : "");
     pkg_key = hash_text(pkg_key, r->b.opts->declarations ? "decl" : "full");
+    pkg_key = hash_text(pkg_key, r->b.components.of);
     for (int i = 0; i < r->b.packages.count; i++) {
         pkg_key = hash_text(pkg_key, r->b.packages.items[i].name);
         pkg_key = hash_text(pkg_key, r->b.packages.items[i].folder);
@@ -6069,6 +6292,7 @@ static bool write_unity_package(const run *r, const char *schema, const uint32_t
         free(old_pkg);
         if (same_pkg) {
             free(pkg_stamp_path);
+            free(was_path);
             free(typed);
             free(was);
             free(dir);
@@ -6083,6 +6307,7 @@ static bool write_unity_package(const run *r, const char *schema, const uint32_t
     // components.json that has the bake read the project again at each
     if (ok && was && r->b.opts->declarations && declarations_written(r, dir, was, typed)) {
         free(pkg_stamp_path);
+        free(was_path);
         free(typed);
         free(was);
         free(dir);
@@ -6092,32 +6317,25 @@ static bool write_unity_package(const run *r, const char *schema, const uint32_t
     }
     ask_to_write();
     sys_remove(pkg_stamp_path);
-    const char *const names[] = {"package.json", "PurrNet.Cheetah.Game.asmdef", "schema.json"};
-    const char *const texts[] = {package, asmdef, typed};
-    const size_t sizes[] = {sizeof package - 1, sizeof asmdef - 1, typed_size};
-    for (int i = 0; ok && i < 3; i++) {
+    const char *const names[] = {"package.json", "PurrNet.Cheetah.Game.asmdef"};
+    const char *const texts[] = {package, asmdef};
+    const size_t sizes[] = {sizeof package - 1, sizeof asmdef - 1};
+    for (int i = 0; ok && i < 2; i++) {
         char *path = path_join(dir, names[i]);
         ok = write_if_changed(path, texts[i], sizes[i]);
         if (!ok) say_cant_write(path);
         free(path);
     }
-    free(typed);
-    // The stub that named the schema's hash for the source generator before: PurrGame.cs is the game's C# now
-    for (int i = 0; i < 2; i++) {
-        char *path = path_join(dir, i ? "PurrGameSchema.cs.meta" : "PurrGameSchema.cs");
-        sys_remove(path);
-        free(path);
-    }
-    // ...with what the game's packages say of their components in Unity (each one's unity.json)
-    unity_package *packages = calloc((size_t)r->b.packages.count + 1, sizeof *packages);
-    if (!packages) abort();
-    for (int i = 0; i < r->b.packages.count; i++) packages[i] = (unity_package){r->b.packages.items[i].folder, r->b.packages.items[i].name};
+    remove_old_files(dir);
+    unity_package *packages = packages_for_unity(&r->b);
     // ...and from the declarations alone, taking none away: components only the game's code gives entities aren't in them
     if (r->player_schema && !r->b.opts->declarations) {
         // The C# of each game into a folder of its own (as deep in the project as the package's, which is how the
         // writer finds the project), then both into the package's
         char *library = path_join(project, "Library");
         char *editor_code = path_join(library, "Purr.editor-code"), *player_code = path_join(library, "Purr.player-code");
+        remove_old_files(editor_code); // As a purr before left them there, which would go into the package's
+        remove_old_files(player_code);
         ok = ok && sys_mkdirs(editor_code) && sys_mkdirs(player_code)
             && unity_code_write(editor_code, schema, r->b.outline, packages, r->b.packages.count)
             && unity_code_write(player_code, r->player_schema, r->player_outline ? r->player_outline : r->b.outline, packages,
@@ -6135,6 +6353,18 @@ static bool write_unity_package(const run *r, const char *schema, const uint32_t
         ok = unity_code_record(record, was, schema, r->b.outline, dir, packages, r->b.packages.count, !r->b.opts->declarations);
         free(record);
     }
+    // ...and what the package is now, once it is: how its components are saved, and the schema it was written from
+    if (ok) {
+        char *records = path_join(project, UNITY_RECORDS_FOLDER);
+        ok = sys_mkdirs(records) && unity_code_components(records, schema, r->b.outline, packages, r->b.packages.count, r->b.components.of);
+        free(records);
+        if (ok && !write_if_changed(was_path, typed, typed_size)) {
+            say_cant_write(was_path);
+            ok = false;
+        }
+    }
+    free(typed);
+    free(was_path);
     if (ok) {
         const uint64_t out_stamp = generated_package_stamp(dir);
         char record[64];
@@ -6772,7 +7002,10 @@ static const char *const page_plain_exports[] = {
     "PURR_PAGE_EXPORT(purr_page_network_supply) void purr_page_network_supply(int supplied, uint32_t datagram) { purr_embed_network_supply(page_embed, supplied != 0, datagram); }\n",
     "PURR_PAGE_EXPORT(purr_page_tick_rate) void purr_page_tick_rate(uint32_t rate) { purr_embed_tick_rate(page_embed, rate); }\n",
     "PURR_PAGE_EXPORT(purr_page_timeout) void purr_page_timeout(uint32_t seconds) { purr_embed_timeout(page_embed, seconds); }\n",
+    "PURR_PAGE_EXPORT(purr_page_late_join) void purr_page_late_join(int32_t how) { purr_embed_late_join(page_embed, how); }\n",
     "PURR_PAGE_EXPORT(purr_page_network_says_lost) void purr_page_network_says_lost(int says) { purr_embed_network_says_lost(page_embed, says != 0); }\n",
+    "PURR_PAGE_EXPORT(purr_page_network_reliable) void purr_page_network_reliable(uint32_t serial, int reliable) { purr_embed_network_reliable(page_embed, serial, reliable != 0); }\n",
+    "PURR_PAGE_EXPORT(purr_page_network_takes_codes) void purr_page_network_takes_codes(int takes) { purr_embed_network_takes_codes(page_embed, takes != 0); }\n",
     "PURR_PAGE_EXPORT(purr_page_network_peer) int purr_page_network_peer(uint32_t serial, uint32_t peer, int connected) { return purr_embed_network_peer(page_embed, serial, peer, connected != 0); }\n",
     "PURR_PAGE_EXPORT(purr_page_network_self) void purr_page_network_self(uint32_t number) { purr_embed_network_self(page_embed, number); }\n",
     "PURR_PAGE_EXPORT(purr_page_authenticates) void purr_page_authenticates(int who) { purr_embed_authenticates(page_embed, (uint8_t)who); }\n",
@@ -7660,41 +7893,12 @@ static void write_unity_declarations(const run *r)
     const build_options *opts = r->b.opts;
     if (!opts->unity_assets) return;
     char *dir = path_join(r->dir, "declared");
-    char *bin = sys_exe_dir();
-    char *purr = path_join(bin, "purr" EXE_SUFFIX); // Itself: the compiler is clang where purr hasn't it built in
-    free(bin);
-    const int fixed = 13;
-    const char **argv = calloc((size_t)(fixed + 2 * opts->define_count + 1), sizeof *argv);
-    if (!argv) abort();
-    int n = 0;
-    argv[n++] = purr;
-    argv[n++] = "unity";
-    argv[n++] = r->b.folder;
-    argv[n++] = "-o";
-    argv[n++] = dir;
-    argv[n++] = "--declarations";
-    argv[n++] = "--assets";
-    argv[n++] = opts->unity_assets;
-    if (opts->project_packages) {
-        argv[n++] = "--project-packages";
-        argv[n++] = opts->project_packages;
-    }
-    if (opts->distribution) argv[n++] = "--distribution";
-    else if (opts->release) argv[n++] = "--release";
-    if (opts->dev) argv[n++] = "--dev"; // The same game, whose bake it takes (keep_unity_reads)
-    if (opts->optimization) argv[n++] = opts->optimization;
-    for (int i = 0; i < opts->define_count; i++) {
-        if (strcmp(opts->defines[i], "DEBUG") == 0) continue; // Every build's but --release's, said again there
-        argv[n++] = "--define";
-        argv[n++] = opts->defines[i];
-    }
-    argv[n] = NULL;
     // The meshes, terrains and AnimatorControllers its scenes name, which the editor exports before its next build,
     // are listed by this build where the editor reads them (UNITY_MESHES_WANTED beside the build's own): on a fresh
     // Library the build fails until they're exported, so a list left in declared/ alone would never be exported
     char *declared = path_join(dir, UNITY_MESHES_WANTED);
     sys_remove(declared);
-    sys_run(argv, NULL, true);
+    build_declarations(opts, r->b.folder, dir, "--declarations", opts->distribution ? "--distribution" : opts->release ? "--release" : NULL);
     if (!opts->release) {
         char *list = sys_read_file(declared, NULL);
         if (list) {
@@ -7703,8 +7907,6 @@ static void write_unity_declarations(const run *r)
         }
     }
     free(declared);
-    free(argv);
-    free(purr);
     free(dir);
 }
 
@@ -7803,6 +8005,8 @@ static void unity_library_outputs(const run *r, unity_built *u)
     char *package = path_join(project, "Packages/dev.purrnet.cheetah.generated/");
     static const char *const kinds[] = {".cs", ".json", ".asmdef"}; // Not Unity's own .meta of each
     for (size_t i = 0; i < sizeof kinds / sizeof kinds[0]; i++) folder_find(package, kinds[i], add_file, &u->outputs);
+    unity_built_output(u, project, UNITY_SCHEMA_FILE); // ...and what's kept of it
+    unity_built_output(u, project, UNITY_COMPONENTS_FILE);
     free(package);
     free(project);
     free(assets);
@@ -7928,6 +8132,7 @@ static void remove_older_builds(const run *r)
 static int purr_unity_declared(const char *root, const build_options *opts)
 {
     run r = {0};
+    r.b.editor_libraries = editor_defaults(opts); // Before setup, as the build it's for has it: one engine, compiled once
     if (!build_setup(&r.b, root, opts, true)) return 1;
     if (!opts->watch) made_by(&r.b, r.b.made_by_cached); // One installation stamp for the whole build
     r.dir = path_absolute(opts->output);
@@ -7955,43 +8160,51 @@ static bool replay_library(run *r, const char *simulation)
     return ok;
 }
 
-// purr replay: the file a Consensus match is watched with after it ends. Its format is
-// purrnet.dev's: "PRW1", the program's and the pack's sizes, then both. The program is WebAssembly with the match alone
-// in it, so one file is every engine's and every system's. Server codegen takes the simulation's asset graph once that
-// identity is fixed. Everything it is made with stays in the build's cache, and a build that isn't of the wanted
-// simulation leaves no file.
-int purr_replay(const char *root, const build_options *said, const char *simulation)
+// What a replay file is built with, whatever it's built of
+static build_options replay_options(const build_options *said)
 {
     build_options opts = *said;
-    char *output = path_absolute(opts.output);
     opts.output = NULL;
     opts.web = opts.unity = opts.embed = true;
     opts.release = opts.distribution = true;
     opts.server = opts.server_strip_assets = true;
     opts.batch = true; // Nothing of the project is written: the game's own build did
-    build b = {.replay_library = true};
-    int code = 1;
+    return opts;
+}
+
+// Whether what was compiled is the simulation the game's build has (NULL for any): else says so
+static bool replay_is(const build *b, const char *simulation)
+{
+    if (!simulation || strcmp(simulation, b->info.simulation) == 0) return true;
+    say_error("the game in %s is simulation %s, not %s, so nothing was written. Build the game again, "
+              "then run purr replay with the same purr, folder, packages, --define and --dev as that build",
+              b->folder, b->info.simulation, simulation);
+    return false;
+}
+
+// purr replay: the file a Consensus match is watched with after it ends. Its format is
+// purrnet.dev's: "PRW1", the program's and the pack's sizes, then both. The program is WebAssembly with the match alone
+// in it, so one file is every engine's and every system's. Server codegen takes the simulation's asset graph once that
+// identity is fixed. Everything it is made with stays in the build's cache, and a build that isn't of the wanted
+// simulation (NULL for any) leaves no file.
+static bool replay_file(build *b, const char *root, const build_options *opts, const char *simulation, const char *output)
+{
+    bool ok = false;
     char *gen = NULL, *program = NULL, *pack = NULL, *wasm = NULL, *packed = NULL, *file = NULL, *fresh = NULL;
     size_t wasm_len = 0, pack_len = 0;
     if (sys_exists(output) && !sys_remove(output)) { // Never an older game's file after a build that failed
         say_error("can't replace %s; close what has it open", output);
         goto done;
     }
-    if (!build_setup(&b, root, &opts, false)) goto done;
-    gen = path_join(b.cache, "gen");
-    program = path_join(b.cache, "replay.wasm");
+    if (!build_setup(b, root, opts, false)) goto done;
+    gen = path_join(b->cache, "gen");
+    program = path_join(b->cache, "replay.wasm");
     pack = pack_of(gen);
     if (!sys_mkdirs(gen) || (sys_exists(pack) && !sys_remove(pack))) {
         say_error("can't write in %s", gen);
         goto done;
     }
-    if (!build_page_program(&b, gen, program, "replay", false)) goto done;
-    if (strcmp(simulation, b.info.simulation) != 0) {
-        say_error("the game in %s is simulation %s, not %s, so no replay file was written. Build the game again, "
-                  "then run purr replay with the same purr, folder, packages, --define and --dev as that build",
-                b.folder, b.info.simulation, simulation);
-        goto done;
-    }
+    if (!build_page_program(b, gen, program, "replay", false) || !replay_is(b, simulation)) goto done;
     wasm = sys_read_file(program, &wasm_len);
     packed = sys_exists(pack) ? sys_read_file(pack, &pack_len) : NULL;
     if (!wasm || (sys_exists(pack) && !packed)) {
@@ -8014,7 +8227,7 @@ int purr_replay(const char *root, const build_options *said, const char *simulat
     char *folder = path_dir(output);
     const bool made = sys_mkdirs(folder);
     free(folder);
-    fresh = path_join(b.cache, "replay.prw");
+    fresh = path_join(b->cache, "replay.prw");
     if (!made || !sys_write_file(fresh, file, 12u + wasm_len + pack_len) || !sys_copy_file(fresh, output)) {
         sys_remove(output);
         say_cant_write(output);
@@ -8022,7 +8235,7 @@ int purr_replay(const char *root, const build_options *said, const char *simulat
     }
     say_done("built the match's replay file, %s", output);
     say_made("replay", output);
-    code = 0;
+    ok = true;
 done:
     free(fresh);
     free(file);
@@ -8031,8 +8244,173 @@ done:
     free(pack);
     free(program);
     free(gen);
+    return ok;
+}
+
+// The working folder of a build from a source is the one its texts' paths are from: back out of it before it's removed
+typedef struct source_visit {
+    char *work, *from;
+    replay_source source;
+    build_options opts;
+} source_visit;
+
+static bool source_enter(source_visit *v, const char *path, const build_options *opts)
+{
+    *v = (source_visit){.work = fetch_work_folder(), .from = path_absolute("."), .opts = *opts};
+    if (!source_read(path, v->work, &v->source)) return false;
+    v->opts.folder = v->source.folder;
+    v->opts.unity_assets = v->opts.project_packages = NULL; // What they gave is in the source
+    v->opts.scene = v->source.scene;
+    v->opts.dev = v->source.dev;
+    v->opts.defines = (const char *const *)v->source.defines.items;
+    v->opts.define_count = v->source.defines.count;
+    asset_files_use_fetched(true);
+    if (sys_enter(v->source.at ? v->source.at : v->work)) return true;
+    say_cant_write(v->work);
+    return false;
+}
+
+static void source_leave(source_visit *v)
+{
+    asset_files_use_fetched(false);
+    sys_enter(v->from);
+    sys_remove_tree(v->work);
+    source_free(&v->source);
+    free(v->from);
+    free(v->work);
+}
+
+// Compiles the game with none of its C, which is all a source is made of
+static bool replay_compiled(build *b, const char *root, const build_options *opts)
+{
+    if (!build_setup(b, root, opts, false)) return false;
+    char *gen = path_join(b->cache, "gen");
+    bool ok = sys_mkdirs(gen);
+    if (!ok) say_error("can't write in %s", gen);
+    ok = ok && generate(b, gen, false, NULL);
+    free(gen);
+    return ok;
+}
+
+// Whether the source at `path` is of the simulation `b` is: the game compiled again, of what's in it alone. False after
+// saying what's wrong.
+static bool source_check(const char *root, const build *of, const char *path)
+{
+    source_visit v;
+    build_step("checking the game's source");
+    bool ok = source_enter(&v, path, of->opts);
+    say_errors_alone(true); // Its warnings are said
+    if (ok) {
+        build b = {.replay_library = true, .source = &v.source};
+        ok = replay_compiled(&b, root, &v.opts);
+        if (ok && strcmp(b.info.simulation, of->info.simulation) != 0) {
+            say_error("the game built from its source is simulation %s, not %s", b.info.simulation, of->info.simulation);
+            ok = false;
+        }
+        free_asset_paths(&b.info);
+    }
+    say_errors_alone(false);
+    source_leave(&v);
+    return ok;
+}
+
+int purr_replay(const char *root, const build_options *said, const char *simulation, const char *source)
+{
+    char *output = said->output ? path_absolute(said->output) : NULL, *source_output = source ? path_absolute(source) : NULL;
+    const build_options opts = replay_options(said);
+    replay_source taken = {0};
+    build b = {.replay_library = true, .taken = source ? &taken : NULL};
+    bool ok = false;
+    if (source && sys_exists(source_output) && !sys_remove(source_output)) {
+        say_error("can't replace %s; close what has it open", source_output);
+        goto done;
+    }
+    if (output ? !replay_file(&b, root, &opts, simulation, output) : !replay_compiled(&b, root, &opts) || !replay_is(&b, simulation)) goto done;
+    if (source) {
+        char *folder = path_dir(source_output), *fresh = path_join(b.cache, "replay.prs");
+        ok = source_write(&b, &taken, fresh) && source_check(root, &b, fresh);
+        if (ok && (!sys_mkdirs(folder) || !sys_copy_file(fresh, source_output))) {
+            sys_remove(source_output);
+            say_cant_write(source_output);
+            ok = false;
+        }
+        free(folder);
+        free(fresh);
+        if (!ok) goto done;
+        say_done("wrote what a replay file is made of, %s", source_output);
+        say_made("source", source_output);
+    }
+    ok = true;
+done:
+    source_free(&taken);
     free(output);
-    return code;
+    free(source_output);
+    return ok ? 0 : 1;
+}
+
+bool purr_is_source(const char *path)
+{
+    return has_extension(path, ".prs") && !sys_is_dir(path);
+}
+
+int purr_replay_again(const char *root, const build_options *said)
+{
+    char *output = path_absolute(said->output), *path = path_absolute(said->folder);
+    const build_options opts = replay_options(said);
+    source_visit v;
+    bool ok = source_enter(&v, path, &opts);
+    if (ok) {
+        build b = {.replay_library = true, .source = &v.source};
+        ok = replay_file(&b, root, &v.opts, NULL, output);
+    }
+    source_leave(&v);
+    free(output);
+    free(path);
+    return ok ? 0 : 1;
+}
+
+static void source_count_entry(void *user, const char *name, const bool is_dir)
+{
+    (void)name;
+    (void)is_dir;
+    ++*(int *)user;
+}
+
+int purr_replay_unpack(const char *source, const char *to)
+{
+    char *folder = path_absolute(to);
+    int there = 0;
+    if (sys_is_dir(folder)) sys_list(folder, source_count_entry, &there);
+    if (there || (sys_exists(folder) && !sys_is_dir(folder))) {
+        say_error("%s isn't an empty folder. Name one that is, or that isn't there yet", folder);
+        free(folder);
+        return 1;
+    }
+    replay_source s;
+    bool ok = sys_mkdirs(folder) && source_read(source, folder, &s);
+    // What a front end gave as text too, each where its path says, for whoever reads it
+    for (int i = 0; ok && i < s.text_count; i++) {
+        const char *name = s.texts[i].path;
+        char *path = NULL;
+        if (source_name_ok(name)) path = path_join(s.at, name);
+        else {
+            char other[32];
+            snprintf(other, sizeof other, "texts/%d.purr", i);
+            path = path_join(folder, other);
+        }
+        char *in = path_dir(path);
+        ok = sys_mkdirs(in) && sys_write_text(path, s.texts[i].text);
+        if (!ok) say_cant_write(path);
+        free(in);
+        free(path);
+    }
+    if (ok) {
+        say_done("unpacked the game of simulation %s, built with purr %s, in %s", s.simulation, s.version, folder);
+        say_made("folder", folder);
+        source_free(&s);
+    }
+    free(folder);
+    return ok ? 0 : 1;
 }
 
 static int unity_desktop(const char *root, const build_options *opts, file_list *index);
@@ -8131,7 +8509,7 @@ static int unity_desktop(const char *root, const build_options *opts, file_list 
     keep_schedule(r.dir, r.gen, r.b.schedule);
     if (r.b.schedule) unity_built_output(&built, r.gen, SCHEDULE_MARKS); // (The file made of it follows the maps too)
     unity_library_outputs(&r, &built);
-    if (built_of_library(&r, &built)) unity_built_keep(&r.b, &built);
+    if (built_of_library(&r, &built) && components_stand(&r.b)) unity_built_keep(&r.b, &built);
     const bool shipped = unity_ship(&r.b, r.dir, &built);
     unity_built_free(&built);
     generation_time("the build's record", step);
@@ -8673,6 +9051,17 @@ bool purr_schedule(const build_options *opts)
     // A Unity project's prefabs and scenes, and its packages' Purr for Unity, as purr unity has them
     unity_sources unity = {0};
     if (opts->unity_assets) {
+        char *kept = purr_work_folder(folder), *work = path_join(kept, "components");
+        components_found components = {0};
+        find_components(opts, folder, &packages, NULL, work, &components);
+        if (components.unknown) { // (Where the game doesn't compile, what it says next is why)
+            say_warning("the prefabs and scenes hold components from the game's .purr files, but purr couldn't read what "
+                        "those components are, so this schedule leaves them out");
+        }
+        unity_assets_set_components(components.file);
+        free(components.file);
+        free(work);
+        free(kept);
         unity_package *listed = calloc((size_t)packages.count + 1, sizeof *listed);
         if (!listed) abort();
         for (int i = 0; i < packages.count; i++) listed[i] = (unity_package){packages.items[i].folder, packages.items[i].name};
@@ -8700,8 +9089,8 @@ bool purr_schedule(const build_options *opts)
                                      .defines = opts->defines, .define_count = opts->define_count,
                                      .profile = opts->measured, .dev = opts->unity_assets ? opts->dev : !bindings,
                                      .bindings = bindings, .csharp_data = bindings && !opts->bindings,
-                                     .bindings_gdscript = opts->bindings_gdscript, .bindings_typescript = opts->bindings_typescript,
-                                     .bindings_csharp = opts->bindings_csharp,
+                                     .bindings_gdscript = opts->bindings_gdscript, .bindings_typescript = opts->bindings_typescript, .bindings_taken = opts->bindings_taken,
+                                     .bindings_csharp = opts->bindings_csharp, .bindings_csharp_nodes = opts->bindings_csharp_nodes,
                                      .embed = opts->unity_assets != NULL};
     sb text = {0};
     codegen_options asked = codegen;
