@@ -92,9 +92,6 @@ public static unsafe partial class Cheetah
     public static extern byte* purr_embed_problems(purr_embed* e);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-    public static extern void purr_embed_made_by(byte* made_by);
-
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     public static extern byte* purr_embed_built_by();
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]

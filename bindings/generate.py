@@ -13,6 +13,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 HEADER = os.path.join(ROOT, 'platform', 'include', 'purr', 'embed.h')
 OUT = os.path.join(ROOT, 'bindings', 'csharp', 'Cheetah.cs')
 INCLUDE = ['-I' + os.path.join(ROOT, 'platform', 'include'), '-I' + os.path.join(ROOT, 'engine', 'include')]
+OWN = {'purr_embed_made_by'}  # The library calls it itself as it's loaded, and Windows' doesn't export it (tools/embed_api.mjs)
 OPAQUE = {'purr_embed', 'purr_host_game'}  # Only ever pointed at
 PLAIN = {'uint8_t': 'byte', 'int8_t': 'sbyte', 'uint16_t': 'ushort', 'int16_t': 'short', 'uint32_t': 'uint', 'int32_t': 'int',
          'uint64_t': 'ulong', 'int64_t': 'long', 'size_t': 'nuint', 'int': 'int', 'unsigned int': 'uint', 'float': 'float',
@@ -29,7 +30,7 @@ def read():
     said = set(re.findall(r'\w+', text))
     for node in ast['inner']:
         kind, name = node['kind'], node.get('name')
-        if kind == 'FunctionDecl' and name.startswith('purr_embed_'):
+        if kind == 'FunctionDecl' and name.startswith('purr_embed_') and name not in OWN:
             functions.append(node)
         elif kind in ('RecordDecl', 'EnumDecl'):
             by_id[node['id']] = node
